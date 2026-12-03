@@ -217,4 +217,31 @@ Efficiency : {
     OutputFilename : "Efficiency.root"
 }
 
+# PhotonDiskGun_module.cc configurations, used by Offline/STMMC/fcl/ApertureGun.fcl.
+# A parallel +z photon beam, uniform over a disk of the aperture's area on one SSC bore
+# axis. Both radii are inside the downstream bore radius, stm.STM_SSC.r_HPGe_b = r_LaBr_b
+# = 6.985.
+ApertureGunCommon : {
+    module_type : PhotonDiskGun
+    # Midway through the SSC, 2 in (Wdepth_f) past its upstream face, where the bore
+    # steps from r_*_f = 12.7 to r_*_b = 6.985. The step lies outside the disk, so no
+    # photon starts on a volume boundary.
+    z : @local::ComponentPositions.HPGe.z
+    E : 1.809 # MeV
+}
+ApertureGun : {
+    HPGe : {
+        @table::ApertureGunCommon
+        x : @local::ComponentPositions.HPGe.x
+        y : @local::ComponentPositions.HPGe.y
+        radius : 5.64190 # sqrt(100 mm^2 / pi), aperture area 1 cm^2
+    }
+    LaBr : {
+        @table::ApertureGunCommon
+        x : @local::ComponentPositions.LaBr.x
+        y : @local::ComponentPositions.LaBr.y
+        radius : 3.98942 # sqrt(50 mm^2 / pi), aperture area 0.5 cm^2
+    }
+}
+
 END_PROLOG
