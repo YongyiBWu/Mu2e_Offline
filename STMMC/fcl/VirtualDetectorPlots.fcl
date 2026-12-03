@@ -37,6 +37,11 @@ physics : {
       YMin : -110.0
       YMax : 110.0
       XYBinWidth : 1.0
+      # The VD's faces: 0.02 mm thick (vd.halfLength 0.01), centered at the cradle front
+      # 40325.3 - 15 - 0.01 = 40310.29 (VirtualDetectorMaker). Steps outside are counted in
+      # the summary, not dropped.
+      ZMin : 40310.28
+      ZMax : 40310.30
       PhotonLines : [1809.0, 844.0, 347.0] # keV
       PhotonLineHalfWidth : 20.0           # keV
       PhotonLineBinWidth : 1.0             # keV
@@ -49,13 +54,17 @@ physics : {
 services.TFileService.fileName : "vd_plots.root"
 
 # ---- VD136 instead of VD101 ----
-# VD136 is the hall-wide plane 600 mm upstream of the STM cradle front, spanning
-# x -7714.0 to -94.0 and y -2312.0 to 3174.4 (see STM_v11.txt); 10 mm bins.
+# VD136 is the hall-wide plane 600 mm upstream of the STM cradle front: a main rectangle
+# x -7713 to -95, y -2311 to 3173.4, plus an alcove tab out to x 2953, y up to 735 (see
+# vd.STMDnStrPlane in STM_v11.txt); 10 mm bins. Its center is 40325.3 - 600 = 39725.3, with
+# no half length subtracted, so its faces are 39725.29 and 39725.31.
 # physics.analyzers.VDPlots.StepPointMCsTag : "compressDetStepMCsSTM136:"
 # physics.analyzers.VDPlots.SimParticlemvTag : "compressDetStepMCsSTM136:"
 # physics.analyzers.VDPlots.VirtualDetectorId : 136
 # physics.analyzers.VDPlots.XMin : -7720.0
-# physics.analyzers.VDPlots.XMax : -90.0
+# physics.analyzers.VDPlots.XMax : 2960.0
 # physics.analyzers.VDPlots.YMin : -2320.0
 # physics.analyzers.VDPlots.YMax : 3180.0
 # physics.analyzers.VDPlots.XYBinWidth : 10.0
+# physics.analyzers.VDPlots.ZMin : 39725.29
+# physics.analyzers.VDPlots.ZMax : 39725.31

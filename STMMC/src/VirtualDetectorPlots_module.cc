@@ -2,14 +2,17 @@
 // intermediate tree. Raw step quantities only, no VDResampler transform.
 //
 // For each requested pdgId, in its own directory pdg<id> (a minus sign written as 'm'):
-//   h_x, h_y, h_z [mm], h_t [ns], h_log10t, h_px, h_py, h_pz, h_pTot [MeV/c], h_Ek [MeV],
+//   h_x, h_y [mm], h_t [ns], h_log10t, h_px, h_py, h_pz, h_pTot [MeV/c], h_Ek [MeV],
 //   h2_y_vs_x
+// z is not plotted: each species' z extent, and how many steps fall outside the expected
+// [ZMin, ZMax], is reported in the endJob summary instead.
 // and, for photons only, a focused kinetic-energy histogram around each PhotonLines entry:
 //   h_Ek_<line>keV over [line - PhotonLineHalfWidth, line + PhotonLineHalfWidth] keV
 // Ek is the kinetic energy, as in VirtualDetectorTree; for photons it is the photon energy.
 // Hit times span many orders of magnitude - prompt hits at ns, the 844 keV line from 27Mg
-// decay (half-life ~9.5 min) at ~1e11 ns - so h_t takes its range from the data and
-// h_log10t shows log10(t/ns) on a fixed axis; t <= 0 goes to h_log10t's underflow.
+// decay (half-life ~9.5 min) at ~1e11 ns - so h_t shows the prompt window on a linear axis
+// (later hits in its overflow) and h_log10t shows log10(t/ns) over the full span; t <= 0
+// goes to h_log10t's underflow.
 //
 // Steps in other virtual detectors are skipped. Steps of other species are counted in the
 // endJob summary but not plotted.
@@ -66,6 +69,8 @@ namespace mu2e {
         fhicl::Atom<double> YMin{Name("YMin"), Comment("y axis lower edge (mm)")};
         fhicl::Atom<double> YMax{Name("YMax"), Comment("y axis upper edge (mm), raised to a whole number of bins")};
         fhicl::Atom<double> XYBinWidth{Name("XYBinWidth"), Comment("x and y bin width (mm), for h_x, h_y and h2_y_vs_x")};
+        fhicl::Atom<double> ZMin{Name("ZMin"), Comment("Expected lower bound of step z (mm); steps outside [ZMin, ZMax] are counted in the summary")};
+        fhicl::Atom<double> ZMax{Name("ZMax"), Comment("Expected upper bound of step z (mm)")};
         fhicl::Sequence<double> PhotonLines{Name("PhotonLines"), Comment("Photon line energies (keV) to give a focused h_Ek_<line>keV")};
         fhicl::Atom<double> PhotonLineHalfWidth{Name("PhotonLineHalfWidth"), Comment("Half width of each focused window (keV)")};
         fhicl::Atom<double> PhotonLineBinWidth{Name("PhotonLineBinWidth"), Comment("Bin width of the focused windows (keV)")};
@@ -76,15 +81,18 @@ namespace mu2e {
       void endJob() override;
     private:
       struct Hists {
-        TH1D *x = nullptr, *y = nullptr, *z = nullptr, *t = nullptr, *log10t = nullptr;
+        TH1D *x = nullptr, *y = nullptr, *t = nullptr, *log10t = nullptr;
         TH1D *px = nullptr, *py = nullptr, *pz = nullptr, *pTot = nullptr, *Ek = nullptr;
         TH2D *yx = nullptr;
         std::vector<TH1D*> lines; // photons only, one per PhotonLines entry
         long n = 0;
+        long nOutsideZ = 0;       // steps with z outside [ZMin, ZMax]
+        double zLo = 0., zHi = 0.; // the most extreme z seen
       };
       art::ProductToken<StepPointMCCollection> StepPointMCsToken;
       art::ProductToken<SimParticleCollection> SimParticlemvToken;
       unsigned long virtualDetectorId = 0;
+      double zMin = 0., zMax = 0.;
       std::vector<double> photonLines;
       GlobalConstantsHandle<ParticleDataList> pdt;
       std::map<int, Hists> hists;        // pdgId -> its histograms
@@ -118,7 +126,11 @@ namespace mu2e {
     StepPointMCsToken(consumes<StepPointMCCollection>(conf().StepPointMCsTag())),
     SimParticlemvToken(consumes<SimParticleCollection>(conf().SimParticlemvTag())),
     virtualDetectorId(conf().VirtualDetectorId()),
+    zMin(conf().ZMin()),
+    zMax(conf().ZMax()),
     photonLines(conf().PhotonLines()) {
+      if (!(zMax > zMin))
+        throw cet::exception("VirtualDetectorPlots") << "ZMax must be above ZMin, got [" << zMin << ", " << zMax << "].";
       const double xyW = conf().XYBinWidth();
       const int nx = nBins(conf().XMin(), conf().XMax(), xyW, "x axis");
       const int ny = nBins(conf().YMin(), conf().YMax(), xyW, "y axis");
@@ -137,13 +149,16 @@ namespace mu2e {
         const double pMax = neutron ? 500. : 8.;     // MeV/c
         const double ekMax = neutron ? 100. : 16.;   // MeV
         const int ekBins = neutron ? 10000 : 16000;  // 10 keV and 1 keV
+        const double tMax = neutron ? 20000. : 5000.; // ns
+        const int tBins = static_cast<int>(tMax / 10.); // 10 ns
 
         art::TFileDirectory dir = tfs->mkdir("pdg" + token(pdg));
         Hists& h = hists[pdg];
         h.x      = dir.make<TH1D>("h_x",      ";x [mm];steps", nx, xLo, xHi);
         h.y      = dir.make<TH1D>("h_y",      ";y [mm];steps", ny, yLo, yHi);
-        h.z      = dir.make<TH1D>("h_z",      ";z [mm];steps", 200, 0., 0.);  // range from the data
-        h.t      = dir.make<TH1D>("h_t",      ";t [ns];steps", 1000, 0., 0.); // range from the data
+        // Every axis is fixed: automatic (xmin == xmax) axes came out empty with the ROOT
+        // version in use.
+        h.t      = dir.make<TH1D>("h_t",      ";t [ns];steps", tBins, 0., tMax);
         h.log10t = dir.make<TH1D>("h_log10t", ";log_{10}(t/ns);steps", 1500, -3., 12.); // 1 ps to ~17 min, 100 bins/decade
         h.px     = dir.make<TH1D>("h_px",     ";px [MeV/c];steps", 2000, -pMax, pMax);
         h.py     = dir.make<TH1D>("h_py",     ";py [MeV/c];steps", 2000, -pMax, pMax);
@@ -188,7 +203,12 @@ namespace mu2e {
       const double t = step.time();
       h.x->Fill(pos.x());
       h.y->Fill(pos.y());
-      h.z->Fill(pos.z());
+      // 1e-6 mm of slack: steps sit on the VD faces, which the geometry computes as sums of
+      // doubles, so a step on a face can differ from ZMin/ZMax by rounding.
+      if (pos.z() < zMin - 1e-6 || pos.z() > zMax + 1e-6)
+        ++h.nOutsideZ;
+      if (h.n == 0 || pos.z() < h.zLo) h.zLo = pos.z();
+      if (h.n == 0 || pos.z() > h.zHi) h.zHi = pos.z();
       h.t->Fill(t);
       h.log10t->Fill(t > 0. ? std::log10(t) : h.log10t->GetXaxis()->GetXmin() - 1.);
       h.px->Fill(mom.x());
@@ -208,6 +228,9 @@ namespace mu2e {
     log << "========= VD" << virtualDetectorId << " summary =========\n";
     for (const auto& [pdg, h] : hists) {
       log << "PDGID " << pdg << ": " << h.n << " steps\n";
+      if (h.n > 0)
+        log << "  z from " << h.zLo << " to " << h.zHi << " mm; " << h.nOutsideZ
+            << " outside the expected [" << zMin << ", " << zMax << "]\n";
       for (size_t i = 0; i < h.lines.size(); ++i) {
         const TH1D* l = h.lines[i];
         log << "  " << photonLines[i] << " keV window: "
