@@ -30,13 +30,13 @@ physics : {
       StepPointMCsTag : "compressDetStepMCsSTM:"
       SimParticlemvTag : "compressDetStepMCsSTM:"
       VirtualDetectorId : 101
-      pdgIds : [2112, 22, 11] # neutrons, photons, electrons
+      pdgIds : [2112, 22, 11, -11] # neutrons, photons, electrons, positrons
       # VD101 is a disk of radius 100 on the DS axis (x = -3904); 1 mm bins.
       XMin : -4014.0
       XMax : -3794.0
       YMin : -110.0
       YMax : 110.0
-      XYBinWidth : 1.0
+      XYBinWidth : 5.0
       # The VD's faces: 0.02 mm thick (vd.halfLength 0.01), centered at the cradle front
       # 40325.3 - 15 - 0.01 = 40310.29 (VirtualDetectorMaker). Steps outside are counted in
       # the summary, not dropped.
