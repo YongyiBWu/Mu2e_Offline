@@ -1,7 +1,7 @@
 # VDResampler training plan (guideline) file.
 #
-# Consumed by VDResamplerConfigure (trainingPlanFile). Specifies per-particle
-# training configuration resolved by (pdgId, dataSourceTag). 
+# Consumed by VDResamplerConfigure, VDResamplerReconfigure, and the training and generation modules
+# (trainingPlanFile). Specifies per-particle training configuration resolved by (pdgId, dataSourceTag).
 #
 # Lookup order (pdgId is the OUTER axis: a particle usually trains similarly across
 # sources; source is the finer override):
@@ -10,6 +10,16 @@
 # ->  particle_training_config.default.default
 # Negative pdgId keys use an 'm' prefix (e.g. pdg_m11 for the positron), matching the
 # model-file naming convention. <source> is the dataSourceTag passed to Configure.
+#
+# rMax [mm] is REQUIRED in every entry: only hits inside this radius on the VD, about the beam axis
+# (x = -3904, y = 0), are used for that particle. It is the VDr of the particle's position transform
+# too, so no generated hit falls outside it. Choose it from the Cylinder study of
+# Offline/STMMC/fcl/VirtualDetectorPlots.fcl (h_r_cyl / h_r).
+#   2311 is the largest disk that fits in the VD136 plane: the floor is that far below the axis. With
+#   a larger rMax the model can place hits in the floor.
+# After changing it, run VDResamplerReconfigure on the ROOT dumps, which redoes the hit summaries and
+# the training fcls, and re-train the particle. The generate side refuses models trained with another
+# rMax than the one in the summary.
 #
 # stage1Method one of: DIFFUSION (train a 1-D pTotal model) | INVERSE_CDF | SPLINE_CDF | KDE
 # (the last three are non-diffusion resamplers read from the source ROOT file at generation).
@@ -41,10 +51,12 @@ common_training_config : { # Common training configuration for all particles
   # the entries MUST be in that order and the list must be exactly that long - the trailing
   # comments below are only documentation, the position is what selects the tag. Per-source tags
   # let one source be re-trained and version-bumped without forcing a bump on the others.
-  versionTag : ["MDC2025ai", # EleBeam
-                "MDC2025ai", # MuBeam
-                "MDC2025au", # TargetStops1809
-                "MDC2025av"  # Neutrals
+  versionTag : ["MDC2025bg-001", # EleBeam         : dts.mu2e.STMBeamToVDEle136.MDC2025bg-001.art
+                "MDC2025bi",     # MuBeam          : dts.mu2e.STMBeamToVDMu136.MDC2025bi.art
+                "MDC2025bi",     # TargetStops1809 : dts.mu2e.STM1809ToVD136.MDC2025bi.art
+                "MDC2025bi",     # Neutrals        : dts.mu2e.STMNeutralsToVD136.MDC2025bi.art
+                "MDC2025bi",     # TargetStops844  : dts.mu2e.STM844ToVD136.MDC2025bi.art
+                "MDC2025bi"      # TargetStops347  : dts.mu2e.STM347ToVD136.MDC2025bi.art
                 ]
   # Run number for the Mu2e-convention sequencer field, zero-padded to 6 digits in every generated
   # file name (e.g. "001200"). Paired there with the 8-digit dataSourceTag enumeration. Required.
@@ -58,12 +70,13 @@ common_training_config : { # Common training configuration for all particles
   InputRootFile : @nil
   TreeName : "VDResamplerTrainingSetup/ttree"
   # ART-source settings (used only when trainingFromROOTFile is false).
-  StepPointMCsTag : "compressDetStepMCsSTM116:"
-  SimParticlemvTag : "compressDetStepMCsSTM116:"
-  # common VD info
-  VirtualDetectorID : 116
-  VDz0 : 37700.39
-  VDr : 2000.0
+  StepPointMCsTag : "compressDetStepMCsSTM136:"
+  SimParticlemvTag : "compressDetStepMCsSTM136:"
+  # common VD info. The radius is per particle: see rMax above.
+  VirtualDetectorID : 136
+  VDz0 : 39725.3 # 600 mm upstream of the STM cradle front (40325.3), see vd.STMDnStrPlane in STM_v11.txt
+  # A species with fewer hits than this inside its rMax gets no training fcl. Required.
+  trainingThreshold : 100
 }
 
 common_prediction_config : {
@@ -271,6 +284,7 @@ particle_training_config : {
   pdg_11 : {
     # enough events to have a fine model; no narrow structure so 1-stage is sufficient
     EleBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V1_ATANH"
       @table::common_fine_structure_1_stage_config
@@ -279,6 +293,7 @@ particle_training_config : {
     }
     # no narrow structure so 1-stage is sufficient
     MuBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V3_ATANH_SQ"
       @table::common_fine_structure_1_stage_config
@@ -287,6 +302,26 @@ particle_training_config : {
     }
     # for 1809 keV from TargetStopsCat, few events, but if needed use the single stage
     TargetStops1809 : {
+      rMax : 2311.0
+      SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH" # almost instantaneous emission, so no significant long tail
+      # SBDMpositionBasis : "V1_ATANH" # default, change if needed
+      @table::common_coarse_structure_1_stage_config
+      @table::schedule_small_sample
+      @table::peaksampling_off
+    }
+    # for the 27Mg lines (844 and 1014.5 keV) from TargetStopsCat, as for 1809 keV. All hits are late
+    # (~1e12 ns, see the photon entry), so there is no prompt bulk with a tail.
+    TargetStops844 : {
+      rMax : 2311.0
+      SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH"
+      # SBDMpositionBasis : "V1_ATANH" # default, change if needed
+      @table::common_coarse_structure_1_stage_config
+      @table::schedule_small_sample
+      @table::peaksampling_off
+    }
+    # for the 347 keV muonic X-ray from TargetStopsCat, as for 1809 keV
+    TargetStops347 : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH" # almost instantaneous emission, so no significant long tail
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config
@@ -295,6 +330,7 @@ particle_training_config : {
     }
     # few events from Neutrals, but if needed use the single stage
     Neutrals : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH" # always safe
       SBDMpositionBasis : "V3_ATANH_SQ"
       @table::common_coarse_structure_1_stage_config
@@ -303,6 +339,7 @@ particle_training_config : {
     }
     # default
     default : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH" # always safe
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config
@@ -317,6 +354,7 @@ particle_training_config : {
     # Simply copy the trained file, rename it to match pdgId, and manually change the configuration 
     # in the particle summary (1-stage, '-' stage 1)
     EleBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V3_ATANH_SQ"
       @table::common_avg_structure_1_stage_config
@@ -325,6 +363,7 @@ particle_training_config : {
     }
     # much fewer events than the electron sample, recommend using the electron model
     MuBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V3_ATANH_SQ"
       @table::common_coarse_structure_1_stage_config
@@ -333,6 +372,7 @@ particle_training_config : {
     }
     # for 1809 keV from TargetStopsCat, few events, but if needed use the single stage
     TargetStops1809 : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH" # almost instantaneous emission, so no significant long tail
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config
@@ -342,6 +382,7 @@ particle_training_config : {
     # probably not needed in Neutrals. go to default if needed
     # default
     default : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH" # always safe
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config
@@ -353,6 +394,7 @@ particle_training_config : {
   pdg_22 : {
     # many events, but backgrounds. no need for 2-stage
     EleBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V1_ATANH"
       # @table::common_fine_structure_1_stage_config
@@ -363,6 +405,7 @@ particle_training_config : {
     # 347keV really hard to sample here (~60/1e6). more events in the tTransAsinh tail
     # should consider a standalone 347 keV. Only background here, 1-stage is sufficient
     MuBeam :  {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V3_ATANH_SQ"
       # @table::common_fine_structure_1_stage_config
@@ -374,11 +417,12 @@ particle_training_config : {
     # likely from scattering. to avoid issue potentially from sampling a extremely narrow peak, do the 2-stage
     # sampling with mid-range resolution
     TargetStops1809 : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V2_ATANH_SQRT"
       @table::common_avg_structure_2_stage_config
       @table::schedule_small_sample
-      @table::peaksampling_late # the only leaf with SBDMpeakWindow* configured (see below)
+      @table::peaksampling_late # uses the SBDMpeakWindow* below
       # Peak importance sampling on the TIME coordinate, 150-300 ns: the generated/mother ratio
       # departs from 1 across that range (overshoot near 200 ns, deficit by 300), where the sharp
       # low-time edge is under-resolved for want of statistics. tTrans is state index 0 in both
@@ -407,8 +451,58 @@ particle_training_config : {
       SBDMpeakTagCenters :    [1.809] # MeV/c, raw pTotal
       SBDMpeakTagHalfWidths : [0.001] # +/- 1 keV
     }
+    # for the 27Mg decay lines from TargetStopsCat. Starting point copied from TargetStops1809: 2-stage,
+    # with the lines tagged. BeamTo2VD844.fcl generates two lines, 843.76 and 1014.52 keV.
+    # The hit times are the true ones, ~818 s (8e11 ns) after the capture. They are NOT folded into the
+    # event window here: that has to be done to the generated hits. V2 rather than V3 basis, since the
+    # V3 time map is centered on prompt times.
+    TargetStops844 : {
+      rMax : 2311.0
+      SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH"
+      SBDMpositionBasis : "V2_ATANH_SQRT"
+      @table::common_avg_structure_2_stage_config
+      @table::schedule_small_sample
+      @table::peaksampling_late # uses the SBDMpeakWindow* below
+      # Peak importance sampling on the TIME coordinate, as for TargetStops1809 (see there), but there
+      # is no prompt edge here. The times follow the 27Mg decay, exponential with a mean life of
+      # 8.187e11 ns, and in log time the steep part is where that dies out: 1.5e12-4e12 ns, which holds
+      # ~15% of the hits. Bounds in the V2 map, ln(t / 1700 ns). Estimated from the mean life, not from
+      # generated samples: check it against h_log10t of VirtualDetectorPlots and the first training.
+      SBDMpeakWindowDims  : [     0 ] # tTrans
+      SBDMpeakWindowLows  : [20.598 ] # 1.5e12 ns
+      SBDMpeakWindowHighs : [21.579 ] # 4e12 ns
+      SBDMpeakGMaxes      : [  0.30 ] # draw up to 30% of samples from the window at low sigma
+      SBDMpeakSigma0s     : [  0.35 ] # taper scale, as for TargetStops1809
+      SBDMpeakAlphas      : [  1.0  ] # 1 = unbiased: oversample the window, do NOT up-weight it
+      SBDMpeakTagCenters :    [0.84376, 1.01452] # MeV/c, raw pTotal
+      SBDMpeakTagHalfWidths : [0.001, 0.001] # +/- 1 keV
+    }
+    # for the 347 keV muonic Al 2p-1s X-ray from TargetStopsCat. Starting point copied from
+    # TargetStops1809: 2-stage, with the line tagged.
+    TargetStops347 : {
+      rMax : 2311.0
+      SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
+      SBDMpositionBasis : "V2_ATANH_SQRT"
+      @table::common_avg_structure_2_stage_config
+      @table::schedule_small_sample
+      @table::peaksampling_late # uses the SBDMpeakWindow* below
+      # Peak importance sampling on the TIME coordinate, as for TargetStops1809 (see there). The X-ray
+      # comes at the muon stop, without the capture lifetime, so the hits are less spread out in time,
+      # but the sharp low-time edge is the same one: the arrival of the stopped muons. Not yet checked
+      # against data: look at h_t of VirtualDetectorPlots. If the window holds more than 30% of the hits
+      # it has no effect (SBDMpeakGMaxes is a floor on the drawn fraction) and should be narrowed.
+      SBDMpeakWindowDims  : [    0  ] # tTrans
+      SBDMpeakWindowLows  : [ -0.177] # 150 ns
+      SBDMpeakWindowHighs : [  0.495] # 300 ns
+      SBDMpeakGMaxes      : [  0.30 ] # draw up to 30% of samples from the window at low sigma
+      SBDMpeakSigma0s     : [  0.35 ] # taper scale ~ the window half-width in tTrans
+      SBDMpeakAlphas      : [  1.0  ] # 1 = unbiased: oversample the window, do NOT up-weight it
+      SBDMpeakTagCenters :    [0.346828] # MeV/c, raw pTotal
+      SBDMpeakTagHalfWidths : [0.001] # +/- 1 keV
+    }
     # hard to produce samples for the same POT, single stage sufficient
     Neutrals : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V1_ATANH"
       # @table::common_avg_structure_1_stage_config
@@ -418,6 +512,7 @@ particle_training_config : {
     }
     # default
     default : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH" # always safe
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_avg_structure_1_stage_config
@@ -429,6 +524,7 @@ particle_training_config : {
   pdg_2112 : {
     # coarse single-stage training for neutrons from the EleBeam, no significant tTrans tail so V2 momentum basis is sufficient
     EleBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH"
       SBDMpositionBasis : "V3_ATANH_SQ"
       @table::common_coarse_structure_1_stage_config
@@ -437,6 +533,7 @@ particle_training_config : {
     }
     # many more events in the MuBeam neutron sample. no significant tTrans tail so stay with V2 momentum basis
     MuBeam : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH"
       SBDMpositionBasis : "V3_ATANH_SQ"
       @table::common_fine_structure_1_stage_config
@@ -446,6 +543,7 @@ particle_training_config : {
     }
     # for 1809 keV from TargetStopsCat, few events, but if needed use the single stage
     TargetStops1809 : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V2_PTOT_SLOPES_ASINH"
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config
@@ -454,6 +552,7 @@ particle_training_config : {
     }
     # single stage
     Neutrals : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH"
       SBDMpositionBasis : "V1_ATANH"
       @table::common_avg_structure_1_stage_config
@@ -462,6 +561,7 @@ particle_training_config : {
     }
     # default
     default : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH" # always safe
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config
@@ -474,6 +574,7 @@ particle_training_config : {
   # mandatory and must supply at least particle_training_config.default.default).
   default : {
     default : {
+      rMax : 2311.0
       SBDMmomentumBasis : "V3_PTOT_SLOPES_ASINH_TIME_ASINH" # always safe
       # SBDMpositionBasis : "V1_ATANH" # default, change if needed
       @table::common_coarse_structure_1_stage_config

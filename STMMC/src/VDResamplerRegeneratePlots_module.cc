@@ -67,11 +67,13 @@
 //     generator.
 //   * trainingPlanFile is then consulted per (sourceTag, pdgId) through the shared
 //     resolvePlanEntry, whose (pdg -> source -> default) fallback is the one the plan file
-//     documents. That is where each particle's SBDMmomentumBasis / SBDMpositionBasis comes
-//     from, so a species trained in V3_..._TIME_ASINH is plotted in it while its neighbour
-//     in V2_PTOT_SLOPES_ASINH is plotted in that.
-//   * common_training_config supplies VirtualDetectorID / VDz0 / VDr, so the geometry
-//     cannot drift from what training used.
+//     documents. That is where each particle's rMax, SBDMmomentumBasis and SBDMpositionBasis
+//     come from, so a species trained in V3_..._TIME_ASINH is plotted in it while its
+//     neighbour in V2_PTOT_SLOPES_ASINH is plotted in that.
+//   * common_training_config supplies VirtualDetectorID / VDz0, so the geometry cannot drift
+//     from what training used.
+// So the plan must be the one the samples were generated with. No model or summary is read to
+// check it.
 // The mother distribution still needs the source ROOT file, which the summary does not
 // name; that is the one thing listed here (MotherRootFile).
 //
@@ -103,8 +105,8 @@
 //     InputRootFile    : "merged_TargetStops1809.root"   # hadd of one source's jobs
 //     TreeName         : "VDResamplerGenerator/ttree"
 //     trainingPlanFile : "Offline/STMMC/fcl/VDResamplerTrainingPlan.fcl"
-//     hitSummaryFile   : "etc.mu2e.STMVDResamplerConfigure_VD116_hitSummary.MDC2025au.001430_00000002.txt"
-//     MotherRootFile   : "nts.mu2e.STMVDResamplerConfigure_VD116_hitDump.MDC2025au.001430_00000002.root"
+//     hitSummaryFile   : "etc.mu2e.STMVDResamplerConfigure_VD136_hitSummary.MDC2025bi.001430_00000002.txt"
+//     MotherRootFile   : "nts.mu2e.STMVDResamplerConfigure_VD136_hitDump.MDC2025bi.001430_00000002.root"
 //     MotherTreeName   : "VDResamplerTrainingSetup/ttree"
 //   }
 //   services.TFileService.fileName : "validation_TargetStops1809.root"
@@ -167,7 +169,7 @@ namespace mu2e {
         fhicl::Atom<std::string> trainingPlanFile{
           Name("trainingPlanFile"),
           Comment("The SAME training plan fhicl the models were trained with. Supplies each "
-                  "particle's SBDMmomentumBasis / SBDMpositionBasis (resolved for this "
+                  "particle's rMax / SBDMmomentumBasis / SBDMpositionBasis (resolved for this "
                   "source) and the common_training_config geometry, so none of it has to be "
                   "restated here."),
           "Offline/STMMC/fcl/VDResamplerTrainingPlan.fcl"};
@@ -224,6 +226,7 @@ namespace mu2e {
       struct SetBasis {
         VDResampler::MomentumBasis momentum = VDResampler::MomentumBasis::V1_CylindricalTransformed;
         VDResampler::PositionBasis position = VDResampler::PositionBasis::V1_Atanh;
+        VDResampler::InverseParams ip{};   // VDr is this particle's rMax
       };
 
       SetBasis basisFor(int pdgId) const;
@@ -241,8 +244,10 @@ namespace mu2e {
       bool haveSourceIndex_ = false;
       int  sourceIndex_ = 0;
 
-      unsigned long virtualDetectorID_ = 116;
-      VDResampler::InverseParams ip_{};
+      unsigned long virtualDetectorID_ = 0;
+      // The transform parameters common to all particles. basisFor adds the particle's rMax.
+      double x0_ = 0.0, y0_ = 0.0, t0_ = 0.0, tScale_ = 0.0, p0_ = 0.0;
+      double VDz0_ = 0.0;
       GlobalConstantsHandle<ParticleDataList> pdt_;
   };
 
@@ -252,7 +257,12 @@ namespace mu2e {
     treeName_        (conf().TreeName()),
     trainingPlanFile_(conf().trainingPlanFile()),
     motherFile_      (conf().MotherRootFile()),
-    motherTree_      (conf().MotherTreeName())
+    motherTree_      (conf().MotherTreeName()),
+    x0_              (conf().X0()),
+    y0_              (conf().Y0()),
+    t0_              (conf().T0()),
+    tScale_          (conf().TScale()),
+    p0_              (conf().P0())
   {
     if (motherFile_.empty())
       throw cet::exception("VDResamplerRegeneratePlots")
@@ -265,18 +275,15 @@ namespace mu2e {
     trainingPlan_ = ParameterSetFromFile(trainingPlanFile_).pSet();
 
     // Geometry from the plan's common_training_config, so it cannot drift from what training
-    // used. These three define the coordinate system BOTH sides are compared in.
+    // used. With the particle's rMax (see basisFor) it defines the coordinate system BOTH sides
+    // are compared in.
     if (!trainingPlan_.has_key("common_training_config"))
       throw cet::exception("VDResamplerRegeneratePlots")
         << "trainingPlanFile " << trainingPlanFile_ << " has no 'common_training_config' table.";
     const fhicl::ParameterSet common =
       trainingPlan_.get<fhicl::ParameterSet>("common_training_config");
     virtualDetectorID_ = static_cast<unsigned long>(common.get<int>("VirtualDetectorID"));
-    ip_ = VDResampler::InverseParams{conf().X0(), conf().Y0(), conf().T0(),
-                                     conf().TScale(), conf().P0(),
-                                     common.get<double>("VDr"),
-                                     common.get<double>("VDz0")};
-    VDResampler::validateGeometry(ip_.VDr, ip_.VDz0, "VDResamplerRegeneratePlots");
+    VDz0_ = common.get<double>("VDz0");
 
     // Recover the source's provenance from the summary file NAME, exactly as the generator's
     // loadSourceSummary does — the shared parser is what keeps the two readings identical.
@@ -318,6 +325,10 @@ namespace mu2e {
     basis.position = VDResampler::parsePositionBasis(
         entry.get<std::string>("SBDMpositionBasis", "V1_ATANH"),
         "VDResamplerRegeneratePlots");
+    const double rMax = VDResampler::resolveRMax(trainingPlan_, sourceTag_, pdgId,
+                                                 "VDResamplerRegeneratePlots");
+    VDResampler::validateGeometry(rMax, VDz0_, "VDResamplerRegeneratePlots");
+    basis.ip = VDResampler::InverseParams{x0_, y0_, t0_, tScale_, p0_, rMax, VDz0_};
     return basis;
   }
 
@@ -420,7 +431,7 @@ namespace mu2e {
       const std::string label = labelFor(pdg);
       report << "\n  " << label << ": " << count << " sample(s), momentum="
              << VDResampler::momentumBasisName(basis.momentum) << ", position="
-             << VDResampler::positionBasisName(basis.position);
+             << VDResampler::positionBasisName(basis.position) << ", rMax=" << basis.ip.VDr << " mm";
 
       auto set = std::make_unique<VDResampler::ValidationPlots>();
       // No TransformedStatsBySlot is passed: those come from the loaded models' stored
@@ -435,7 +446,7 @@ namespace mu2e {
       // object of one particle's comparison can land in another's.
       set->book(validationDir.mkdir(label), label, basis.momentum, basis.position,
                 pdg, pdt_->particle(pdg).mass(),
-                motherFile_, motherTree_, virtualDetectorID_, ip_,
+                motherFile_, motherTree_, virtualDetectorID_, basis.ip,
                 "VDResamplerRegeneratePlots");
       plots.emplace(pdg, std::move(set));
       bases.emplace(pdg, basis);
@@ -462,12 +473,13 @@ namespace mu2e {
       // through this identical call (ValidationPlots::fillMother), so both sides stay in the
       // same coordinates.
       const SetBasis& basis = bases.at(pdgId);
+      const VDResampler::InverseParams& ip = basis.ip;
       VDResampler::GeneratedTransformed g;
       g.basis    = basis.momentum;
       g.posBasis = basis.position;
       VDResampler::forwardTransformSample(
-          x, y, ip_.VDz0, t, px, py, pz,
-          ip_.x0, ip_.y0, ip_.t0, ip_.tScale, ip_.p0, ip_.VDr, ip_.VDz0,
+          x, y, ip.VDz0, t, px, py, pz,
+          ip.x0, ip.y0, ip.t0, ip.tScale, ip.p0, ip.VDr, ip.VDz0,
           g.xTrans, g.yTrans, g.tTrans, g.m0, g.m1, g.m2,
           basis.momentum, &pzFallback, basis.position);
 
@@ -498,6 +510,14 @@ namespace mu2e {
       for (double v : pzFallback.firstValues) oss << ' ' << v;
       mf::LogWarning("VDResamplerRegeneratePlots") << oss.str();
     }
+
+    // The generator cannot place a sample outside the rMax its model was trained with.
+    if (pzFallback.clampCount > 0)
+      mf::LogWarning("VDResamplerRegeneratePlots")
+        << pzFallback.clampCount << " generated sample(s) lie at or outside their species' rMax in "
+        << trainingPlanFile_ << ". The samples were probably generated with a larger rMax than the "
+        << "plan now has, in which case the comparison is not valid: use the plan they were "
+        << "generated with.";
 
     // ---- finalize: rebin to the MERGED statistics, normalize, score, draw. This is the
     // same call the generator makes at endJob, so the output is the per-job plots' exact

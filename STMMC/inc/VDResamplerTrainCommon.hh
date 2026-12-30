@@ -66,7 +66,7 @@ struct TrainState {
     // Geometry / particle filter
     unsigned long virtualDetectorID = 0;
     double VDz0 = 0.0;
-    double VDr  = 0.0;
+    double VDr  = 0.0;   // the particle's rMax: both the hit selection and the transform's radius
     int pdgID   = 0;
 
     // Training control
@@ -433,12 +433,12 @@ inline std::string ensureBinExtension(const std::string& path, const std::string
 }
 
 // ---------------------------------------------------------------------------
-// validateGeometry — throw if VDr or VDz0 are geometrically invalid
+// validateGeometry — throw if VDr (the particle's rMax) or VDz0 are geometrically invalid
 // ---------------------------------------------------------------------------
 inline void validateGeometry(double VDr, double VDz0, const std::string& moduleName) {
-    if (VDr <= 0.0)
+    if (!(VDr > 0.0) || !std::isfinite(VDr))
         throw cet::exception(moduleName)
-            << "VDr must be positive (got " << VDr << "); "
+            << "VDr (rMax) must be positive (got " << VDr << "); "
             << "rho = r/VDr would produce inf/NaN in the transformed coordinates.";
     if (!std::isfinite(VDz0))
         throw cet::exception(moduleName) << "VDz0 must be finite (got " << VDz0 << ").";

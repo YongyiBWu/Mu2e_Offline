@@ -51,10 +51,11 @@ namespace mu2e {
         fhicl::Atom<std::string> SBDMloadCheckPointStage1ModelFile{    Name("SBDMloadCheckPointStage1ModelFile"),    Comment("Checkpoint file to load for the stage-1 model (.dat, or legacy .bin/.csv)"),    "" };
         fhicl::Atom<std::string> SBDMloadCheckPointStage2ModelFile{    Name("SBDMloadCheckPointStage2ModelFile"),    Comment("Checkpoint file to load for the stage-2 model (.dat, or legacy .bin/.csv)"),    "" };
         fhicl::Atom<bool>       SBDMpromoteEMA{                           Name("SBDMpromoteEMA"),                           Comment("Promote EMA weights to network (and reset optimizer) once at the start of training"), false };
-        // VirtualDetectorID / VDz0 / VDr now come from the training plan's common_training_config, 
-        // and no longer individually configured. pdgID stays as each generated fcl trains one particle.
-        fhicl::Atom<std::string> trainingPlanFile{ Name("trainingPlanFile"), Comment("The SAME training plan fhicl the job was configured from; supplies VirtualDetectorID / VDz0 / VDr") };
+        // VirtualDetectorID / VDz0 come from the training plan's common_training_config, and are not
+        // individually configured. pdgID and rMax are here as each generated fcl trains one particle.
+        fhicl::Atom<std::string> trainingPlanFile{ Name("trainingPlanFile"), Comment("The SAME training plan fhicl the job was configured from; supplies VirtualDetectorID / VDz0") };
         fhicl::Atom<int>    pdgID{             Name("pdgID"),             Comment("pdgID of the particle to train on") };
+        fhicl::Atom<double> rMax{              Name("rMax"),              Comment("Train on the hits inside this radius on the VD (mm). Also the VDr of the position transform.") };
         fhicl::Atom<std::string> SBDMmomentumBasis{ Name("SBDMmomentumBasis"), Comment("Momentum transform basis: V1_CYLINDRICAL, V2_PTOT_SLOPES, V2_PTOT_SLOPES_ASINH, V3_PTOT_SLOPES_ASINH_TIME_ASINH"), "V2_PTOT_SLOPES" };
         fhicl::Atom<std::string> SBDMpositionBasis{ Name("SBDMpositionBasis"), Comment("Radial position map u(rho), rho=r/VDr: V1_ATANH, V2_ATANH_SQRT, V3_ATANH_SQ"), "V1_ATANH" };
         fhicl::Atom<int>    SBDMtimeEmbeddingDim{ Name("SBDMtimeEmbeddingDim"), Comment("Time embedding dimension"),            0 };
@@ -198,7 +199,7 @@ namespace mu2e {
     if (planFile.empty())
       throw cet::exception("VDResamplerTrain")
         << "trainingPlanFile is required: it is where the VD geometry (VirtualDetectorID, "
-        << "VDz0, VDr) comes from.";
+        << "VDz0) comes from.";
     const fhicl::ParameterSet plan = ParameterSetFromFile(planFile).pSet();
     if (!plan.has_key("common_training_config"))
       throw cet::exception("VDResamplerTrain")
@@ -206,7 +207,7 @@ namespace mu2e {
     const fhicl::ParameterSet common = plan.get<fhicl::ParameterSet>("common_training_config");
     state_.virtualDetectorID   = static_cast<unsigned long>(common.get<int>("VirtualDetectorID"));
     state_.VDz0                = common.get<double>("VDz0");
-    state_.VDr                 = common.get<double>("VDr");
+    state_.VDr                 = conf().rMax();
     state_.pdgID               = conf().pdgID();
     state_.trainingEpochs      = conf().SBDMtrainingEpochs();
     state_.trainingSize        = conf().SBDMtrainingSize();
@@ -337,6 +338,8 @@ namespace mu2e {
 
       double x    = step.position().x();
       double y    = step.position().y();
+      if (!VDResampler::insideSelection(x, y, state_.VDr)) // VDr == rMax
+        continue;
       double z    = step.position().z();
       double px   = step.momentum().x();
       double py   = step.momentum().y();

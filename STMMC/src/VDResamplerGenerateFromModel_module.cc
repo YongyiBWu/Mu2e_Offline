@@ -174,15 +174,14 @@ namespace mu2e {
           Comment("TTree name in resamplerSourceRootFile."),
           "ttree"
         };
-        // VirtualDetectorID, VDz0 and VDr are NOT module parameters: they come from the
-        // training plan's common_training_config, the single source of truth. VDr is baked
-        // into the inverse transforms, so a local override that disagreed with training
-        // would scale every generated position and momentum slope with nothing to flag it.
+        // VirtualDetectorID and VDz0 are NOT module parameters: they come from the training
+        // plan's common_training_config, the single source of truth. Neither is rMax, the VDr
+        // baked into the inverse transforms: it is per particle, and is read from the model.
         fhicl::Atom<std::string> trainingPlanFile{
           Name("trainingPlanFile"),
           Comment("The SAME training plan fhicl that configured the training job (e.g. "
                   "VDResamplerTrainingPlan.fcl). REQUIRED: it supplies the VD geometry "
-                  "(VirtualDetectorID / VDz0 / VDr) from common_training_config, so the inverse "
+                  "(VirtualDetectorID / VDz0) from common_training_config, so the inverse "
                   "transforms cannot drift from the coordinate system training used.")
         };
         fhicl::Atom<bool> useHeun{
@@ -248,6 +247,7 @@ namespace mu2e {
       // VD geometry, read from the training plan's common_training_config at construction.
       unsigned long virtualDetectorID_ = 0;
       double VDz0_ = 0.0;
+      // The rMax the particle was trained with, read from the loaded model.
       double VDr_ = 0.0;
       bool doROOTDump_;
       bool doValidationPlots_;
@@ -319,12 +319,12 @@ namespace mu2e {
     produces<GenParticleCollection>();
 
     // Geometry from the training plan's common_training_config, so it cannot drift from what
-    // training used. VDr in particular is baked into the inverse position/momentum transforms.
+    // training used. The radius is not in it: it is read from the model below.
     const std::string planFile = conf().trainingPlanFile();
     if (planFile.empty())
       throw cet::exception("VDResamplerGenerateFromModel")
         << "trainingPlanFile is required: it is where the VD geometry (VirtualDetectorID, "
-        << "VDz0, VDr) comes from.";
+        << "VDz0) comes from.";
     const fhicl::ParameterSet plan = ParameterSetFromFile(planFile).pSet();
     if (!plan.has_key("common_training_config"))
       throw cet::exception("VDResamplerGenerateFromModel")
@@ -332,9 +332,6 @@ namespace mu2e {
     const fhicl::ParameterSet common = plan.get<fhicl::ParameterSet>("common_training_config");
     virtualDetectorID_ = static_cast<unsigned long>(common.get<int>("VirtualDetectorID"));
     VDz0_ = common.get<double>("VDz0");
-    VDr_  = common.get<double>("VDr");
-
-    VDResampler::validateGeometry(VDr_, VDz0_, "VDResamplerGenerateFromModel");
 
     stage1Method_ = VDResampler::parseStage1Method(conf().SBDMstage1Method(), "VDResamplerGenerateFromModel");
     const bool useResampler = (stage1Method_ != VDResampler::Stage1Method::DIFFUSION);
@@ -393,6 +390,8 @@ namespace mu2e {
       // is cross-checked against it; a pre-v9 one stores 0 and the name stands alone.
       VDResampler::checkPdgId(stage2Model_->pdgId(), pdgId_,
                               "Stage-2 model " + stage2ModelFile_, "VDResamplerGenerateFromModel");
+      VDr_ = VDResampler::recordedVDr(stage2Model_->buildConstants(),
+                                      "Stage-2 model " + stage2ModelFile_, "VDResamplerGenerateFromModel");
       VDResampler::checkBuildConstants(stage2Model_->buildConstants(), VDr_, VDz0_,
                                        "Stage-2 model " + stage2ModelFile_, "VDResamplerGenerateFromModel");
 
@@ -425,7 +424,7 @@ namespace mu2e {
             << "SBDMstage1Method=" << conf().SBDMstage1Method()
             << " requires resamplerSourceRootFile (the pTotal source).";
         ptotResampler_.buildFromRoot(srcFile, conf().resamplerSourceTreeName(),
-                                     virtualDetectorID_, pdgId_,
+                                     virtualDetectorID_, pdgId_, VDr_,
                                      stage1Method_, "VDResamplerGenerateFromModel");
       } else {
         stage1Model_ = std::make_unique<ScoreBasedDiffusionModel>(
@@ -478,9 +477,14 @@ namespace mu2e {
       pdgId_ = loadPDGIdFromFileName(allAtOnceModelFile_);
       VDResampler::checkPdgId(allAtOnceModel_->pdgId(), pdgId_,
                               "All-at-once model " + allAtOnceModelFile_, "VDResamplerGenerateFromModel");
+      VDr_ = VDResampler::recordedVDr(allAtOnceModel_->buildConstants(),
+                                      "All-at-once model " + allAtOnceModelFile_, "VDResamplerGenerateFromModel");
       VDResampler::checkBuildConstants(allAtOnceModel_->buildConstants(), VDr_, VDz0_,
                                        "All-at-once model " + allAtOnceModelFile_, "VDResamplerGenerateFromModel");
     }
+
+    // The geometry is complete only now that the model has supplied the radius.
+    VDResampler::validateGeometry(VDr_, VDz0_, "VDResamplerGenerateFromModel");
 
     z_gen_ = VDz0_;
 

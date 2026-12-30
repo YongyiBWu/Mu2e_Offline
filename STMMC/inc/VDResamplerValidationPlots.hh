@@ -272,9 +272,19 @@ struct DimSpec {
 
 // Physical-quantity slots, in the order fillGenerated takes them. kRhoNorm is derived
 // rather than passed in: the normalized in-plane radius rho = r/VDr about the
-// transform's own (x0,y0). See physicalDimSpecs.
-enum PhysicalSlot { kPx = 0, kPy = 1, kPz = 2, kX = 3, kY = 4, kT = 5, kRhoNorm = 6 };
-constexpr int kNPhysicalSlots = 7;
+// transform's own (x0,y0). See physicalDimSpecs. kLog10T is derived too: log10(t/ns).
+enum PhysicalSlot { kPx = 0, kPy = 1, kPz = 2, kX = 3, kY = 4, kT = 5, kRhoNorm = 6, kLog10T = 7 };
+constexpr int kNPhysicalSlots = 8;
+
+// Range of the log10(t/ns) axis: from below the transform's kMinSafeTime (0.1 ns) to ~28 h, which
+// covers the 27Mg lines (mean life 8.2e11 ns). 100 bins per decade.
+constexpr int    kLog10TBins = 1600;
+constexpr double kLog10TLo = -2., kLog10THi = 14.;
+
+// log10(t/ns), with t <= 0 sent to the underflow.
+inline double log10Time(double t) {
+    return (t > 0.) ? std::log10(t) : kLog10TLo - 1.;
+}
 
 // Transform-side slot for the derived radial coordinate. Past the six real transform
 // slots (0-5), so it never collides with a TransformedStatsBySlot index.
@@ -398,7 +408,8 @@ inline std::vector<DimSpec> transformedDimSpecs(MomentumBasis basis, PositionBas
     if (asinhTime)
         specs.push_back({"tTransAsinh", "tTransAsinh", "", 2000, -6., 6., true, 2});
     else
-        specs.push_back({"tTrans", "tTrans", "", 2400, -4., 8., true, 2});
+        // Up to 24 so that late hits fit: t = 1e12 ns is at ln(1e12 / 1700) = 20.2.
+        specs.push_back({"tTrans", "tTrans", "", 5600, -4., 24., true, 2});
 
     if (isV1) {
         specs.push_back({"prTrans",   "prTrans",   "", 3000, -2., 4., true, 3});
@@ -433,7 +444,8 @@ inline std::vector<DimSpec> transformedDimSpecs(MomentumBasis basis, PositionBas
 // one, whose spectrum extends well past the few-MeV range that covers the other species, and
 // the time one, since neutrons are slow enough to keep arriving long after the prompt species
 // have. Both keep the other species' bin width, so only the range changes, not the resolution.
-inline std::vector<DimSpec> physicalDimSpecs(int pdgId) {
+// The x and y axes span exactly the disk the particle is trained on, +/- VDr about (x0, y0).
+inline std::vector<DimSpec> physicalDimSpecs(int pdgId, double x0, double y0, double VDr) {
     const bool isNeutron = (pdgId == 2112);
     const double pmax  = isNeutron ? 50. : 8.;
     const int    pnbin = 1000;
@@ -448,9 +460,12 @@ inline std::vector<DimSpec> physicalDimSpecs(int pdgId) {
     specs.push_back({"px", "px [MeV]", " MeV", 2 * pnbin, -pmax, pmax, false, kPx});
     specs.push_back({"py", "py [MeV]", " MeV", 2 * pnbin, -pmax, pmax, false, kPy});
     specs.push_back({"pz", "pz [MeV]", " MeV", pznbin, 0., pzmax, false, kPz});
-    specs.push_back({"x",  "x [mm]", "mm", 800, -3904. - 2000., -3904. + 2000., false, kX});
-    specs.push_back({"y",  "y [mm]", "mm", 800, -2000., 2000., false, kY});
+    specs.push_back({"x",  "x [mm]", "mm", 800, x0 - VDr, x0 + VDr, false, kX});
+    specs.push_back({"y",  "y [mm]", "mm", 800, y0 - VDr, y0 + VDr, false, kY});
     specs.push_back({"t",  "t [ns]", "ns", tnbin, 0., tmax, false, kT});
+    // The linear t axis shows the prompt window only; this one also covers late hits, such as
+    // the whole TargetStops844 sample at ~1e12 ns.
+    specs.push_back({"log10t", "log_{10}(t/ns)", "", kLog10TBins, kLog10TLo, kLog10THi, false, kLog10T});
 
     // Normalized radius rho = r/VDr about the transform's own (x0,y0), on a fixed [0,1]
     // axis so the rim is always at 1 and species are directly comparable. Worth its own
@@ -468,13 +483,13 @@ inline std::vector<DimSpec> physicalDimSpecs(int pdgId) {
 
 // Full per-dimension comparison list: transformed coordinates + physical quantities.
 // `stats` (optional) re-sizes the TRANSFORMED axes to the model's training population; the
-// physical axes are always the static ranges, since those are in detector units the model
-// statistics say nothing about.
+// physical axes never use them, since those are in detector units the model statistics say
+// nothing about.
 inline std::vector<DimSpec> perDimensionSpecs(MomentumBasis basis, PositionBasis posBasis,
-                                              int pdgId,
+                                              int pdgId, double x0, double y0, double VDr,
                                               const TransformedStatsBySlot* stats = nullptr) {
     std::vector<DimSpec> specs = transformedDimSpecs(basis, posBasis, stats);
-    const std::vector<DimSpec> phys = physicalDimSpecs(pdgId);
+    const std::vector<DimSpec> phys = physicalDimSpecs(pdgId, x0, y0, VDr);
     specs.insert(specs.end(), phys.begin(), phys.end());
     return specs;
 }
@@ -531,7 +546,9 @@ struct Dim2DSpec {
 // because a generation job's sample count is not known this early; finalize() coarsens them
 // to the statistics once both counts are in, so an over-fine booking costs nothing while an
 // over-coarse one would have thrown the structure away before it could be recovered.
-inline std::vector<Dim2DSpec> correlationDimSpecs(MomentumBasis basis, int pdgId) {
+// As in physicalDimSpecs, the position axes span the disk of radius VDr about (x0, y0).
+inline std::vector<Dim2DSpec> correlationDimSpecs(MomentumBasis basis, int pdgId,
+                                                  double x0, double y0, double VDr) {
     const bool isNeutron = (pdgId == 2112);
     const bool isPhoton  = (pdgId == 22);
     const double pmax  = isNeutron ? 50. : 8.;
@@ -561,26 +578,26 @@ inline std::vector<Dim2DSpec> correlationDimSpecs(MomentumBasis basis, int pdgId
     std::vector<Dim2DSpec> specs;
     // specs.push_back({zName + "_vs_r", "r [mm] per 5mm", zName + " per " + pPer,
     specs.push_back({zName + "_vs_r", "r [mm]", zName + " [MeV]",
-                     Var2D::kR, zVar, 400, 0., 2000., p2bin, 0., pmax});
+                     Var2D::kR, zVar, 400, 0., VDr, p2bin, 0., pmax});
     // specs.push_back({"pt_vs_r", "r [mm] per 5mm", "pt per " + pPer,
     specs.push_back({"pt_vs_r", "r [mm]", "pt [MeV]",
-                     Var2D::kR, Var2D::kPt, 400, 0., 2000., p2bin, 0., pmax});
+                     Var2D::kR, Var2D::kPt, 400, 0., VDr, p2bin, 0., pmax});
     // pr and pphi are SIGNED projections, so unlike pt/pTot they need a two-sided y range:
     // a range starting at 0 would silently drop the inward- / backward-going half of the
     // population into the underflow.
     // specs.push_back({"pr_vs_r", "r [mm] per 5mm", "pr per " + pPer,
     specs.push_back({"pr_vs_r", "r [mm]", "pr [MeV]",
-                     Var2D::kR, Var2D::kPr, 400, 0., 2000., 2 * p2bin, -pmax, pmax});
+                     Var2D::kR, Var2D::kPr, 400, 0., VDr, 2 * p2bin, -pmax, pmax});
     // specs.push_back({"pphi_vs_r", "r [mm] per 5mm", "pphi per " + pPer,
     specs.push_back({"pphi_vs_r", "r [mm]", "pphi [MeV]",
-                     Var2D::kR, Var2D::kPphi, 400, 0., 2000., 2 * p2bin, -pmax, pmax});
+                     Var2D::kR, Var2D::kPphi, 400, 0., VDr, 2 * p2bin, -pmax, pmax});
     // specs.push_back({"pt_vs_pz", "pz per " + pPer, "pt per " + pPer,
     specs.push_back({"pt_vs_pz", "pz [MeV]", "pt [MeV]",
                      Var2D::kPz, Var2D::kPt, p2bin, 0., pmax, p2bin, 0., pmax});
     // specs.push_back({"y_vs_x", "x [mm] per 10mm", "y [mm] per 10mm",
     specs.push_back({"y_vs_x", "x [mm]", "y [mm]",
-                     Var2D::kX, Var2D::kY, 400, -3904. - 2000., -3904. + 2000.,
-                     400, -2000., 2000.});
+                     Var2D::kX, Var2D::kY, 400, x0 - VDr, x0 + VDr,
+                     400, y0 - VDr, y0 + VDr});
     // Neutrons arrive late and slow, so their time-momentum view needs a far wider window.
     if (isNeutron)
         // specs.push_back({zName + "_vs_t", "t [ns] per 40ns", zName + " per " + perMeV(25 * pbin),
@@ -683,8 +700,8 @@ public:
         pdgId_      = pdgId;
         moduleName_ = moduleName;
         dir_        = std::make_unique<art::TFileDirectory>(dir);
-        specs_      = perDimensionSpecs(basis, posBasis, pdgId, stats);
-        specs2D_    = correlationDimSpecs(basis, pdgId);
+        specs_      = perDimensionSpecs(basis, posBasis, pdgId, ip.x0, ip.y0, ip.VDr, stats);
+        specs2D_    = correlationDimSpecs(basis, pdgId, ip.x0, ip.y0, ip.VDr);
         // The 2D views' r and pr/pphi are measured about the SAME detector axis the
         // transform uses, so both sides share one origin and one mass.
         x0_   = ip.x0;
@@ -794,7 +811,7 @@ public:
                                               posBasis_);
         const double trans[kRhoTransSlot + 1] =
             {g.xTrans, g.yTrans, g.tTrans, g.m0, g.m1, g.m2, rhoTrans};
-        const double phys[kNPhysicalSlots] = {px, py, pz, x, y, t, rhoNorm};
+        const double phys[kNPhysicalSlots] = {px, py, pz, x, y, t, rhoNorm, log10Time(t)};
         for (size_t i = 0; i < specs_.size(); ++i) {
             const DimSpec& s = specs_[i];
             generated_[i]->Fill(s.transformed ? trans[s.slot] : phys[s.slot]);
@@ -991,7 +1008,7 @@ private:
         static const std::set<std::string> kLogY = {
             "prTrans", "pphiTrans", "urTrans", "uphiTrans",
             "urTransAsinh", "uphiTransAsinh",
-            "t", "tTrans", "tTransAsinh",
+            "t", "log10t", "tTrans", "tTransAsinh",
             "px", "py", "pz"
         };
         return kLogY.count(suffix) > 0;
@@ -1347,8 +1364,9 @@ private:
                     unsigned long virtualDetectorID, const InverseParams& ip)
     {
         PzFallbackStats pzStats;
+        // ip.VDr is this particle's rMax, so the mother holds the hits the model trained on.
         forEachAcceptedHitRoot(
-            sourceFile, sourceTree, virtualDetectorID, pdgId_, moduleName_,
+            sourceFile, sourceTree, virtualDetectorID, pdgId_, ip.VDr, moduleName_,
             [&](double x, double y, double z, double t, double px, double py, double pz) {
                 double xTrans, yTrans, tTrans, m0, m1, m2;
                 forwardTransformSample(x, y, z, t, px, py, pz,
@@ -1372,7 +1390,8 @@ private:
                     radialForward(std::min(rhoNorm, 1.0 - kRhoClampEpsilon), posBasis_);
                 const double trans[kRhoTransSlot + 1] =
                     {xTrans, yTrans, tTrans, m0, m1, m2, rhoTrans};
-                const double phys[kNPhysicalSlots] = {pxm, pym, pzm, xm, ym, tm, rhoNorm};
+                const double phys[kNPhysicalSlots] =
+                    {pxm, pym, pzm, xm, ym, tm, rhoNorm, log10Time(tm)};
                 for (size_t i = 0; i < specs_.size(); ++i) {
                     const DimSpec& s = specs_[i];
                     mother_[i]->Fill(s.transformed ? trans[s.slot] : phys[s.slot]);
@@ -1388,7 +1407,7 @@ private:
             throw cet::exception(moduleName_)
                 << "ValidationPlots [" << label_ << "]: no accepted hits in " << sourceFile
                 << ":" << sourceTree << " (VDid=" << virtualDetectorID << ", pdgId=" << pdgId_
-                << ", pz>0), so there is no mother distribution to compare against.";
+                << ", pz>0, r<" << ip.VDr << " mm), so there is no mother distribution to compare against.";
 
         if (pzStats.count > 0)
             mf::LogWarning(moduleName_)

@@ -1,6 +1,31 @@
 #include "Offline/MachineLearningTools/inc/ScoreBasedDiffusionModel.hh"
 
+#include <iterator>
+
+#include "cetlib/sha1.h"
+
 namespace mu2e {
+
+    // The checksum at the end of a binary model file (format version >= 10).
+    static constexpr size_t kSha1Bytes = 20;
+
+    // SHA-1 of `content`, as kSha1Bytes raw bytes.
+    static std::string sha1Raw(const std::string& content) {
+        cet::sha1 hash(content);
+        std::string raw;
+        for (unsigned char byte : hash.digest()) raw.push_back(static_cast<char>(byte));
+        return raw;
+    }
+
+    // Raw bytes as lowercase hexadecimal, for the log. To get the same text from a model file
+    // outside of this code: head -c -20 <file> | sha1sum
+    static std::string toHexString(const std::string& raw) {
+        std::ostringstream os;
+        for (char c : raw)
+            os << std::hex << std::setw(2) << std::setfill('0')
+               << static_cast<int>(static_cast<unsigned char>(c));
+        return os.str();
+    }
 
     // SiLU activation function (Sigmoid Linear Unit)
     // Defined as: silu(x) = x / (1 + exp(-x))
@@ -1767,12 +1792,9 @@ namespace mu2e {
         int basisTag
     )
     {
-        // Write binary
-        std::ofstream out(filename, std::ios::binary);
-        if (!out) {
-            throw cet::exception("ScoreBasedDiffusionModel::saveModel")
-                << "Cannot open file " << filename;
-        }
+        // The binary content is built in memory first, so that its checksum can be appended
+        // before anything is written to the file.
+        std::ostringstream out(std::ios::binary);
 
         auto wI32 = [&](int32_t  v){ out.write(reinterpret_cast<const char*>(&v), 4); };
         auto wU32 = [&](uint32_t v){ out.write(reinterpret_cast<const char*>(&v), 4); };
@@ -1817,8 +1839,11 @@ namespace mu2e {
         // build constants (both immediately after categoricalConditionDim). Like basisTag
         // these are opaque here; the caller assigns the ids and decides what a disagreement
         // means. v<=8 files load pdgId as 0 ("not recorded") and the list as empty.
+        // 10 = appends, after "ENDM", the 20-byte SHA-1 of everything before it. The loader
+        // verifies it before reading any other field, so a file damaged anywhere is rejected,
+        // not only a truncated one. v<=9 files have none and load without the check.
         out.write("SBDM", 4);
-        wU32(9u);
+        wU32(10u);
 
         // Model architecture & hyper-parameters
         wI32(static_cast<int32_t>(dim_));
@@ -1917,18 +1942,36 @@ namespace mu2e {
             }
         }
 
-        // End-of-stream sentinel (format version >= 3). A complete file ends in "ENDM";
-        // the loader reads and verifies it, so a file truncated after otherwise-plausible
-        // contents is rejected instead of silently loading partial data.
+        // End-of-content sentinel (format version >= 3). The loader reads and verifies it, so a
+        // file truncated after otherwise-plausible contents is rejected instead of silently
+        // loading partial data.
         out.write("ENDM", 4);
+        if (!out.good())
+            throw cet::exception("ScoreBasedDiffusionModel::saveModel")
+                << "Failed to build the content of " << filename << " in memory.";
+
+        const std::string content = out.str();
+        const std::string digest  = sha1Raw(content); // format version >= 10
+
+        std::ofstream file(filename, std::ios::binary);
+        if (!file) {
+            throw cet::exception("ScoreBasedDiffusionModel::saveModel")
+                << "Cannot open file " << filename;
+        }
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+        file.write(digest.data(), static_cast<std::streamsize>(digest.size()));
 
         // Flush and check: a write that failed part-way (a full disk or an exhausted grid
         // quota) otherwise leaves a truncated checkpoint behind and the job exits 0.
-        out.flush();
-        if (!out.good())
+        file.flush();
+        if (!file.good())
             throw cet::exception("ScoreBasedDiffusionModel::saveModel")
                 << "Failed while writing " << filename
                 << "; the file is incomplete. Check available space and quota.";
+
+        // The checksum identifies this exact model: loadModel logs it again.
+        mf::LogInfo("ScoreBasedDiffusionModel::saveModel")
+            << "Saved " << filename << ", content SHA-1 " << toHexString(digest);
     }
 
     void ScoreBasedDiffusionModel::saveModelCsv(
@@ -2169,11 +2212,20 @@ namespace mu2e {
         bool isBin = hasExt(".dat") || hasExt(".bin");
         bool isCsv = hasExt(".csv");
         if (isBin) {
-            std::ifstream bin(filename, std::ios::binary);
-            if (!bin) {
+            // The whole file is read first, so that its checksum can be verified before any
+            // field is used.
+            std::ifstream file(filename, std::ios::binary);
+            if (!file) {
                 throw cet::exception("ScoreBasedDiffusionModel::loadModel")
                     << "Cannot open binary file " << filename;
             }
+            const std::string content{std::istreambuf_iterator<char>(file),
+                                      std::istreambuf_iterator<char>()};
+            if (file.bad()) {
+                throw cet::exception("ScoreBasedDiffusionModel::loadModel")
+                    << "Read error in binary file " << filename;
+            }
+            std::istringstream bin(content, std::ios::binary);
 
             // Fail with an attributable message on a short read, instead of letting
             // an uninitialized/garbage value propagate into a vector allocation (which
@@ -2231,14 +2283,32 @@ namespace mu2e {
             };
 
             // Magic + version
-            char magic[4]; bin.read(magic, 4);
+            char magic[4] = {0}; bin.read(magic, 4);
             if (std::string(magic, 4) != "SBDM")
                 throw cet::exception("ScoreBasedDiffusionModel::loadModel")
                     << "Invalid magic bytes in binary file " << filename;
             uint32_t version = rU32();
-            if (version < 1 || version > 9)
+            if (version < 1 || version > 10)
                 throw cet::exception("ScoreBasedDiffusionModel::loadModel")
                     << "Unsupported binary file version " << version;
+
+            // Checksum (version >= 10): the last bytes of the file are the SHA-1 of all the
+            // others. Checked before any other field is read.
+            std::string checksum = "none (format version < 10)"; // for the log message below
+            if (version >= 10) {
+                constexpr size_t kHeaderBytes = 8; // magic + version, already read
+                if (content.size() < kHeaderBytes + kSha1Bytes)
+                    fail("checksum");
+                const size_t bodySize = content.size() - kSha1Bytes;
+                const std::string stored   = content.substr(bodySize);
+                const std::string computed = sha1Raw(content.substr(0, bodySize));
+                if (stored != computed)
+                    throw cet::exception("ScoreBasedDiffusionModel::loadModel")
+                        << "Checksum mismatch in " << filename << ": the file records SHA-1 "
+                        << toHexString(stored) << " but its content has " << toHexString(computed)
+                        << ". The file is truncated or damaged; copy or train it again.";
+                checksum = toHexString(stored);
+            }
 
             // Model parameters
             int dim            = rI32();
@@ -2422,9 +2492,9 @@ namespace mu2e {
             }
 
             // End-of-stream sentinel (version >= 3 only; versions 1-2 predate it, so they
-            // are accepted without it for back-compatibility). A complete version-3 file
-            // ends in "ENDM"; its absence means the file was truncated after otherwise-
-            // plausible contents.
+            // are accepted without it for back-compatibility). The content of a complete file
+            // ends in "ENDM", followed only by the checksum in version >= 10; its absence means
+            // the file was truncated after otherwise-plausible contents.
             if (version >= 3) {
                 char endTag[4] = {0};
                 bin.read(endTag, 4);
@@ -2524,7 +2594,8 @@ namespace mu2e {
 
             mf::LogInfo("ScoreBasedDiffusionModel::loadModel")
                 << "Binary model loaded from " << filename
-                << " (format version " << version << ", basisTag " << basisTag
+                << " (format version " << version << ", content SHA-1 " << checksum
+                << ", basisTag " << basisTag
                 << ", categoricalConditionDim=" << categoricalConditionDim
                 << ", adamStep=" << loadedAdamStep << ", epochs=" << numEpochs << ")";
             return model;

@@ -626,6 +626,8 @@ namespace mu2e{
 
         // Save the model to a binary file (.dat) preserving full double precision.
         // This is the default save format. Use saveModelCsv for human-readable output.
+        // The file ends with a SHA-1 checksum of its content (binary format v10+), which is
+        // logged here and again by loadModel. loadModel refuses a file that does not match it.
         //
         // Parameters:
         //   filename - Path to the binary file (default: "DiffusionModel.bin"; callers in the

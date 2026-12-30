@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "Offline/GeneralUtilities/inc/ParameterSetFromFile.hh"
-#include "Offline/STMMC/inc/VDResamplerPtotResampler.hh"   // setBranchAddressChecked
+#include "Offline/STMMC/inc/VDResamplerPtotResampler.hh"   // forEachAcceptedHitRoot
 #include "Offline/STMMC/inc/VDResamplerTrainCommon.hh"
 #include "Offline/STMMC/inc/VDResamplerTransforms.hh"
 #include "Offline/SeedService/inc/SeedService.hh"
@@ -29,9 +29,6 @@
 #include "fhiclcpp/types/Sequence.h"
 #include "messagefacility/MessageLogger/MessageLogger.h"
 
-#include "TFile.h"
-#include "TTree.h"
-
 namespace mu2e {
   class VDResamplerTrainFromRoot : public art::EDAnalyzer {
     public:
@@ -48,12 +45,14 @@ namespace mu2e {
         fhicl::Atom<std::string> SBDMloadCheckPointStage1ModelFile{    Name("SBDMloadCheckPointStage1ModelFile"),    Comment("Checkpoint file to load for the stage-1 model (.dat, or legacy .bin/.csv)"),    "" };
         fhicl::Atom<std::string> SBDMloadCheckPointStage2ModelFile{    Name("SBDMloadCheckPointStage2ModelFile"),    Comment("Checkpoint file to load for the stage-2 model (.dat, or legacy .bin/.csv)"),    "" };
         fhicl::Atom<bool>       SBDMpromoteEMA{                           Name("SBDMpromoteEMA"),                           Comment("Promote EMA weights to network (and reset optimizer) once at the start of training"), false };
-        // VirtualDetectorID / VDz0 / VDr are NOT module parameters: they come from the
+        // VirtualDetectorID / VDz0 are NOT module parameters: they come from the
         // training plan's common_training_config, the single source of truth the generate
-        // side also reads. pdgID stays here because each generated fcl trains one particle.
-        // No C++ default on it: a fcl that omits it must fail rather than train photons.
-        fhicl::Atom<std::string> trainingPlanFile{ Name("trainingPlanFile"), Comment("The SAME training plan fhicl the job was configured from; supplies VirtualDetectorID / VDz0 / VDr") };
+        // side also reads. pdgID and rMax are here because each generated fcl trains one
+        // particle. No C++ default on them: a fcl that omits pdgID must fail rather than train
+        // photons, and one that omits rMax must fail rather than train on the whole plane.
+        fhicl::Atom<std::string> trainingPlanFile{ Name("trainingPlanFile"), Comment("The SAME training plan fhicl the job was configured from; supplies VirtualDetectorID / VDz0") };
         fhicl::Atom<int>    pdgID{             Name("pdgID"),             Comment("PDG ID to select") };
+        fhicl::Atom<double> rMax{              Name("rMax"),              Comment("Train on the hits inside this radius on the VD (mm). Also the VDr of the position transform.") };
         fhicl::Atom<std::string> SBDMmomentumBasis{ Name("SBDMmomentumBasis"), Comment("Momentum transform basis: V1_CYLINDRICAL, V2_PTOT_SLOPES, V2_PTOT_SLOPES_ASINH, V3_PTOT_SLOPES_ASINH_TIME_ASINH"), "V2_PTOT_SLOPES" };
         fhicl::Atom<std::string> SBDMpositionBasis{ Name("SBDMpositionBasis"), Comment("Radial position map u(rho), rho=r/VDr: V1_ATANH, V2_ATANH_SQRT, V3_ATANH_SQ"), "V1_ATANH" };
         fhicl::Atom<int>    SBDMtimeEmbeddingDim{ Name("SBDMtimeEmbeddingDim"), Comment("Time embedding dimension"),            0 };
@@ -196,7 +195,7 @@ namespace mu2e {
     if (planFile.empty())
       throw cet::exception("VDResamplerTrainFromRoot")
         << "trainingPlanFile is required: it is where the VD geometry (VirtualDetectorID, "
-        << "VDz0, VDr) comes from.";
+        << "VDz0) comes from.";
     const fhicl::ParameterSet plan = ParameterSetFromFile(planFile).pSet();
     if (!plan.has_key("common_training_config"))
       throw cet::exception("VDResamplerTrainFromRoot")
@@ -204,7 +203,7 @@ namespace mu2e {
     const fhicl::ParameterSet common = plan.get<fhicl::ParameterSet>("common_training_config");
     state_.virtualDetectorID   = static_cast<unsigned long>(common.get<int>("VirtualDetectorID"));
     state_.VDz0                = common.get<double>("VDz0");
-    state_.VDr                 = common.get<double>("VDr");
+    state_.VDr                 = conf().rMax();
     state_.pdgID               = conf().pdgID();
     state_.trainingEpochs      = conf().SBDMtrainingEpochs();
     state_.trainingSize        = conf().SBDMtrainingSize();
@@ -320,33 +319,11 @@ namespace mu2e {
   }
 
   void VDResamplerTrainFromRoot::endJob() {
-    // Open ROOT file and read training data. TFile::Open is used to handle xroot:// paths.
-    auto fin = std::unique_ptr<TFile>{TFile::Open(inputRootFile_.c_str(), "READ")};
-    if (!fin || fin->IsZombie())
-      throw cet::exception("VDResamplerTrainFromRoot") << "Cannot open ROOT file: " << inputRootFile_;
-    TTree* ttree = dynamic_cast<TTree*>(fin->Get(treeName_.c_str()));
-    if (!ttree)
-      throw cet::exception("VDResamplerTrainFromRoot") << "Cannot find TTree: " << treeName_;
-
-    double time = 0., x = 0., y = 0., z = 0., px = 0., py = 0., pz = 0.;
-    int stepPdgId = 0;
-    ULong64_t vdId = 0;
-    const std::string ctx = "VDResamplerTrainFromRoot";
-    VDResampler::setBranchAddressChecked(ttree, "time",              &time,      ctx);
-    VDResampler::setBranchAddressChecked(ttree, "x",                 &x,         ctx);
-    VDResampler::setBranchAddressChecked(ttree, "y",                 &y,         ctx);
-    VDResampler::setBranchAddressChecked(ttree, "z",                 &z,         ctx);
-    VDResampler::setBranchAddressChecked(ttree, "px",                &px,        ctx);
-    VDResampler::setBranchAddressChecked(ttree, "py",                &py,        ctx);
-    VDResampler::setBranchAddressChecked(ttree, "pz",                &pz,        ctx);
-    VDResampler::setBranchAddressChecked(ttree, "pdgId",             &stepPdgId, ctx);
-    VDResampler::setBranchAddressChecked(ttree, "virtualdetectorId", &vdId,      ctx);
-
-    for (Long64_t i = 0; i < ttree->GetEntries(); ++i) {
-      ttree->GetEntry(i);
-      if (vdId != state_.virtualDetectorID || (stepPdgId != state_.pdgID && state_.pdgID != 0) || pz <= 0)
-        continue;
-
+    // Read the training data: the hits passing the standard selection, inside rMax (== state_.VDr).
+    VDResampler::forEachAcceptedHitRoot(
+        inputRootFile_, treeName_, state_.virtualDetectorID, state_.pdgID, state_.VDr,
+        "VDResamplerTrainFromRoot",
+        [this](double x, double y, double z, double time, double px, double py, double pz) {
       // mom0/mom1/mom2 are the three transformed momentum values in state_.momentumBasis.
       double x_trans, y_trans, t_trans, mom0_t, mom1_t, mom2_t;
       VDResampler::forwardTransformSample(
@@ -361,8 +338,7 @@ namespace mu2e {
 
       VDResampler::accumulateNorm(state_, t_trans, x_trans, y_trans, mom0_t, mom1_t, mom2_t);
       VDResampler::collectSample (state_, t_trans, x_trans, y_trans, mom0_t, mom1_t, mom2_t, pTotRaw);
-    }
-    fin->Close();
+    });
 
     // Single summary warning for any pz fallbacks accumulated over the TTree loop.
     if (pzFallback_.count > 0) {

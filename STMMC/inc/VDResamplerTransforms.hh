@@ -387,9 +387,9 @@ namespace mu2e {
       return "unknown";
     }
 
-    // This job's values. VDr/VDz0 are per-job (from the training plan) so they are
-    // passed in; the rest are this build's compile-time constants. All are written
-    // regardless of basis — an unused one costs nothing and keeps the list uniform.
+    // This model's values. VDz0 is common to the training plan and VDr is the particle's own
+    // rMax, so they are passed in; the rest are this build's compile-time constants. All are
+    // written regardless of basis — an unused one costs nothing and keeps the list uniform.
     inline std::vector<std::pair<int, double>> currentBuildConstants(double VDr, double VDz0) {
       return {
         {static_cast<int>(BuildConstantId::kVDr),            VDr},
@@ -427,6 +427,17 @@ namespace mu2e {
             << what << " was built with " << buildConstantName(id) << " = " << it->second
             << ", but this job uses " << expected.second << ". Re-train, or restore the value.";
       }
+    }
+
+    // The VDr (the particle's rMax) a model was trained with. Throws if the model does not
+    // record it, which is the case before format v9.
+    inline double recordedVDr(const std::vector<std::pair<int, double>>& stored,
+                              const std::string& what, const std::string& moduleName) {
+      for (const auto& kv : stored)
+        if (kv.first == static_cast<int>(BuildConstantId::kVDr)) return kv.second;
+      throw cet::exception(moduleName)
+        << what << " does not record the VDr it was trained with (model files before format 9 "
+        << "do not), so its position transform cannot be inverted. Re-train it.";
     }
 
     // Cross-check a checkpoint's recorded pdgId against the one inferred from the model
@@ -484,6 +495,22 @@ namespace mu2e {
          << ", peakTagged=" << (unpackPeakTagged(tag) ? "yes" : "no")
          << " (tag " << tag << ")";
       return os.str();
+    }
+
+    // ------------------------------------------------------------------------
+    // Position selection
+    // ------------------------------------------------------------------------
+
+    // Whether a hit at (x, y) on the virtual detector is used for a particle: inside the disk
+    // of radius rMax about (kX0, kY0). rMax comes from the particle's entry in the training
+    // plan, and is also the VDr of its position transform, so the edge of the selected hits
+    // sits at rho = 1 and no generated hit can fall outside it.
+    //
+    // Every step that reads hits (the summary counts, the training, the pTotal resampler and
+    // the mother distribution) must use this one function, so that they all see the same hits.
+    // A non-disk selection would also need its own position transform.
+    inline bool insideSelection(double x, double y, double rMax) {
+      return std::hypot(x - kX0, y - kY0) < rMax;
     }
 
     // ------------------------------------------------------------------------

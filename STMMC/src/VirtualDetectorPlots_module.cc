@@ -17,10 +17,30 @@
 // Steps in other virtual detectors are skipped. Steps of other species are counted in the
 // endJob summary but not plotted.
 //
+// With the optional Cylinder table, each downstream-going step (pz > 0) is also extended in a
+// straight line, to see whether it enters a cylinder whose axis is along z. This is the study
+// that rMax in VDResamplerTrainingPlan.fcl is chosen from. Two distances are used:
+//   r : of the step itself, on the virtual detector, from (VDResampler::kX0, kY0). This is
+//       the r that rMax cuts on. It is not extrapolated.
+//   d : the smallest distance of the extended line from the cylinder axis, anywhere in the
+//       cylinder's z range. The step enters the cylinder if d <= R.
+// Per species, added to the directories above:
+//   h_r          r of every downstream-going step
+//   h_r_cyl      r of the entering ones; h_r_cyl / h_r is the fraction entering at each r
+//   h2_d_vs_r    d against r, every downstream-going step. Counting only d <= R2 gives the
+//                result for a cylinder of another radius R2 (same axis and z range).
+//   h2_y_vs_x_cyl, h_Ek_cyl, h_log10t_cyl   entering steps only
+// The endJob summary lists the rMax that keeps 90 to 99.9 % of the entering steps. It covers
+// one job: for hadded output, repeat it from the merged h_r and h_r_cyl.
+// The straight line ignores scattering in air, walls and floor, so a particle that scatters
+// into the cylinder is not counted as entering.
+//
 // Original author: Yongyi Wu
 
 // stdlib includes
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -39,6 +59,7 @@
 // fhicl includes
 #include "canvas/Utilities/InputTag.h"
 #include "fhiclcpp/types/Atom.h"
+#include "fhiclcpp/types/OptionalTable.h"
 #include "fhiclcpp/types/Sequence.h"
 
 // message handling
@@ -49,6 +70,7 @@
 #include "Offline/GlobalConstantsService/inc/ParticleDataList.hh"
 #include "Offline/MCDataProducts/inc/SimParticle.hh"
 #include "Offline/MCDataProducts/inc/StepPointMC.hh"
+#include "Offline/STMMC/inc/VDResamplerTransforms.hh" // kX0, kY0
 
 // ROOT includes
 #include "TH1D.h"
@@ -59,6 +81,13 @@ namespace mu2e {
     public:
       using Name=fhicl::Name;
       using Comment=fhicl::Comment;
+      struct CylinderConfig {
+        fhicl::Atom<double> X{Name("X"), Comment("x of the cylinder axis (mm)")};
+        fhicl::Atom<double> Y{Name("Y"), Comment("y of the cylinder axis (mm)")};
+        fhicl::Atom<double> R{Name("R"), Comment("Cylinder radius (mm)")};
+        fhicl::Atom<double> ZMin{Name("ZMin"), Comment("Upstream end of the cylinder (mm)")};
+        fhicl::Atom<double> ZMax{Name("ZMax"), Comment("Downstream end of the cylinder (mm)")};
+      };
       struct Config {
         fhicl::Atom<art::InputTag> StepPointMCsTag{Name("StepPointMCsTag"), Comment("Tag identifying the StepPointMCs")};
         fhicl::Atom<art::InputTag> SimParticlemvTag{Name("SimParticlemvTag"), Comment("Tag identifying the SimParticlemv")};
@@ -74,6 +103,7 @@ namespace mu2e {
         fhicl::Sequence<double> PhotonLines{Name("PhotonLines"), Comment("Photon line energies (keV) to give a focused h_Ek_<line>keV")};
         fhicl::Atom<double> PhotonLineHalfWidth{Name("PhotonLineHalfWidth"), Comment("Half width of each focused window (keV)")};
         fhicl::Atom<double> PhotonLineBinWidth{Name("PhotonLineBinWidth"), Comment("Bin width of the focused windows (keV)")};
+        fhicl::OptionalTable<CylinderConfig> Cylinder{Name("Cylinder"), Comment("If present, also plot which downstream-going steps enter this cylinder when extended in a straight line")};
       };
       using Parameters = art::EDAnalyzer::Table<Config>;
       explicit VirtualDetectorPlots(const Parameters& conf);
@@ -88,11 +118,26 @@ namespace mu2e {
         long n = 0;
         long nOutsideZ = 0;       // steps with z outside [ZMin, ZMax]
         double zLo = 0., zHi = 0.; // the most extreme z seen
+        // The rest is used only with a Cylinder.
+        TH1D *r = nullptr, *rCyl = nullptr, *EkCyl = nullptr, *log10tCyl = nullptr;
+        TH2D *dr = nullptr, *yxCyl = nullptr;
+        long nUpstream = 0;       // pz <= 0
+        long nDownstream = 0;     // pz > 0
+        long nEnter = 0;          // pz > 0 and entering the cylinder
       };
+      struct Cylinder {
+        double x = 0., y = 0., r = 0., zMin = 0., zMax = 0.;
+      };
+      // Smallest distance of the straight line through pos along mom from the cylinder axis,
+      // within the cylinder's z range and not upstream of pos. Needs mom.z() > 0. Infinite if
+      // pos is already past the cylinder.
+      double closestDistance(const CLHEP::Hep3Vector& pos, const CLHEP::Hep3Vector& mom) const;
       art::ProductToken<StepPointMCCollection> StepPointMCsToken;
       art::ProductToken<SimParticleCollection> SimParticlemvToken;
       unsigned long virtualDetectorId = 0;
       double zMin = 0., zMax = 0.;
+      bool useCylinder = false;
+      Cylinder cylinder;
       std::vector<double> photonLines;
       GlobalConstantsHandle<ParticleDataList> pdt;
       std::map<int, Hists> hists;        // pdgId -> its histograms
@@ -140,6 +185,21 @@ namespace mu2e {
       if (!(lineHW > 0.0))
         throw cet::exception("VirtualDetectorPlots") << "PhotonLineHalfWidth must be positive, got " << lineHW << " keV.";
 
+      // The r axis reaches the farthest corner of the x-y range from (kX0, kY0).
+      int nr = 0;
+      double rHi = 0.;
+      if (auto const cyl = conf().Cylinder()) {
+        useCylinder = true;
+        cylinder = Cylinder{cyl->X(), cyl->Y(), cyl->R(), cyl->ZMin(), cyl->ZMax()};
+        if (!(cylinder.r > 0.) || !(cylinder.zMax > cylinder.zMin))
+          throw cet::exception("VirtualDetectorPlots") << "Cylinder needs R > 0 and ZMax > ZMin, got R " << cylinder.r
+                                                       << " and z [" << cylinder.zMin << ", " << cylinder.zMax << "].";
+        const double dxFar = std::max(std::abs(xLo - VDResampler::kX0), std::abs(xHi - VDResampler::kX0));
+        const double dyFar = std::max(std::abs(yLo - VDResampler::kY0), std::abs(yHi - VDResampler::kY0));
+        nr = nBins(0., std::hypot(dxFar, dyFar), xyW, "r axis");
+        rHi = nr * xyW;
+      }
+
       art::ServiceHandle<art::TFileService> tfs;
       for (int pdg : conf().pdgIds()) {
         if (hists.count(pdg))
@@ -151,6 +211,9 @@ namespace mu2e {
         const int ekBins = neutron ? 10000 : 16000;  // 10 keV and 1 keV
         const double tMax = neutron ? 20000. : 5000.; // ns
         const int tBins = static_cast<int>(tMax / 10.); // 10 ns
+        // 1 ps to ~28 h, 100 bins/decade. The 27Mg lines have a mean life of 8.2e11 ns.
+        const int log10tBins = 1700;
+        const double log10tLo = -3., log10tHi = 14.;
 
         art::TFileDirectory dir = tfs->mkdir("pdg" + token(pdg));
         Hists& h = hists[pdg];
@@ -159,13 +222,21 @@ namespace mu2e {
         // Every axis is fixed: automatic (xmin == xmax) axes came out empty with the ROOT
         // version in use.
         h.t      = dir.make<TH1D>("h_t",      ";t [ns];steps", tBins, 0., tMax);
-        h.log10t = dir.make<TH1D>("h_log10t", ";log_{10}(t/ns);steps", 1500, -3., 12.); // 1 ps to ~17 min, 100 bins/decade
+        h.log10t = dir.make<TH1D>("h_log10t", ";log_{10}(t/ns);steps", log10tBins, log10tLo, log10tHi);
         h.px     = dir.make<TH1D>("h_px",     ";px [MeV/c];steps", 2000, -pMax, pMax);
         h.py     = dir.make<TH1D>("h_py",     ";py [MeV/c];steps", 2000, -pMax, pMax);
         h.pz     = dir.make<TH1D>("h_pz",     ";pz [MeV/c];steps", 2000, -pMax, pMax);
         h.pTot   = dir.make<TH1D>("h_pTot",   ";|p| [MeV/c];steps", 2000, 0., pMax);
         h.Ek     = dir.make<TH1D>("h_Ek",     ";E_{k} [MeV];steps", ekBins, 0., ekMax);
         h.yx     = dir.make<TH2D>("h2_y_vs_x", ";x [mm];y [mm]", nx, xLo, xHi, ny, yLo, yHi);
+        if (useCylinder) {
+          h.r         = dir.make<TH1D>("h_r",           ";r [mm];downstream-going steps", nr, 0., rHi);
+          h.rCyl      = dir.make<TH1D>("h_r_cyl",       ";r [mm];entering steps", nr, 0., rHi);
+          h.dr        = dir.make<TH2D>("h2_d_vs_r",     ";r [mm];d [mm]", nr, 0., rHi, nr, 0., rHi);
+          h.yxCyl     = dir.make<TH2D>("h2_y_vs_x_cyl", ";x [mm];y [mm]", nx, xLo, xHi, ny, yLo, yHi);
+          h.EkCyl     = dir.make<TH1D>("h_Ek_cyl",      ";E_{k} [MeV];entering steps", ekBins, 0., ekMax);
+          h.log10tCyl = dir.make<TH1D>("h_log10t_cyl",  ";log_{10}(t/ns);entering steps", log10tBins, log10tLo, log10tHi);
+        }
         if (pdg == 22) { // PDGCode::gamma
           for (double line : photonLines) {
             const double lo = line - lineHW;
@@ -176,6 +247,19 @@ namespace mu2e {
         }
       }
     };
+
+  double VirtualDetectorPlots::closestDistance(const CLHEP::Hep3Vector& pos, const CLHEP::Hep3Vector& mom) const {
+    // s is the z traveled from pos; [sLo, sHi] is the part of the line inside the z range.
+    const double sLo = std::max(cylinder.zMin - pos.z(), 0.);
+    const double sHi = cylinder.zMax - pos.z();
+    if (sHi < sLo)
+      return std::numeric_limits<double>::infinity();
+    const double ux = mom.x() / mom.z(), uy = mom.y() / mom.z();
+    const double dx = pos.x() - cylinder.x, dy = pos.y() - cylinder.y;
+    const double u2 = ux*ux + uy*uy;
+    const double s = (u2 > 0.) ? std::clamp(-(dx*ux + dy*uy) / u2, sLo, sHi) : sLo;
+    return std::hypot(dx + s*ux, dy + s*uy);
+  };
 
   void VirtualDetectorPlots::analyze(const art::Event& event) {
     auto const& StepPointMCs = event.getProduct(StepPointMCsToken);
@@ -210,7 +294,8 @@ namespace mu2e {
       if (h.n == 0 || pos.z() < h.zLo) h.zLo = pos.z();
       if (h.n == 0 || pos.z() > h.zHi) h.zHi = pos.z();
       h.t->Fill(t);
-      h.log10t->Fill(t > 0. ? std::log10(t) : h.log10t->GetXaxis()->GetXmin() - 1.);
+      const double log10t = (t > 0.) ? std::log10(t) : h.log10t->GetXaxis()->GetXmin() - 1.;
+      h.log10t->Fill(log10t);
       h.px->Fill(mom.x());
       h.py->Fill(mom.y());
       h.pz->Fill(mom.z());
@@ -219,6 +304,25 @@ namespace mu2e {
       h.yx->Fill(pos.x(), pos.y());
       for (TH1D* l : h.lines)
         l->Fill(1000. * ek); // keV
+      if (useCylinder) {
+        if (mom.z() > 0.) {
+          const double r = std::hypot(pos.x() - VDResampler::kX0, pos.y() - VDResampler::kY0);
+          const double d = closestDistance(pos, mom);
+          ++h.nDownstream;
+          h.r->Fill(r);
+          h.dr->Fill(r, d);
+          if (d <= cylinder.r) {
+            ++h.nEnter;
+            h.rCyl->Fill(r);
+            h.yxCyl->Fill(pos.x(), pos.y());
+            h.EkCyl->Fill(ek);
+            h.log10tCyl->Fill(log10t);
+          }
+        }
+        else {
+          ++h.nUpstream;
+        }
+      }
       ++h.n;
     }
   };
@@ -235,6 +339,28 @@ namespace mu2e {
         const TH1D* l = h.lines[i];
         log << "  " << photonLines[i] << " keV window: "
             << static_cast<long>(l->Integral(1, l->GetNbinsX())) << " steps\n";
+      }
+      if (!useCylinder)
+        continue;
+      log << "  upstream-going: " << h.nUpstream << ", downstream-going: " << h.nDownstream
+          << ", of which entering the cylinder: " << h.nEnter << "\n";
+      if (h.nEnter == 0)
+        continue;
+      for (double keep : {0.90, 0.95, 0.99, 0.999}) {
+        // Upper edge of the first r bin at which this fraction of the entering steps is reached.
+        double nEnterBelow = 0., nBelow = 0.;
+        int bin = 0;
+        while (bin < h.rCyl->GetNbinsX() && nEnterBelow < keep * h.nEnter) {
+          ++bin;
+          nEnterBelow += h.rCyl->GetBinContent(bin);
+          nBelow += h.r->GetBinContent(bin);
+        }
+        log << "    " << 100. * keep << " % of the entering steps: ";
+        if (nEnterBelow < keep * h.nEnter)
+          log << "not reached within the r axis\n";
+        else
+          log << "rMax " << h.rCyl->GetXaxis()->GetBinUpEdge(bin) << " mm, which keeps "
+              << 100. * nBelow / h.nDownstream << " % of all downstream-going steps\n";
       }
     }
     for (const auto& [pdg, n] : otherPdgIds)

@@ -1,22 +1,33 @@
 // VDResamplerReconfigure_module.cc
-// Re-emits the VDResampler training fcls from an EXISTING hit summary, without re-running over the
-// data. VDResamplerConfigure must make a full pass over a dataset to count hits per particle; that
-// pass is expensive and its result — the per-particle hit counts, plus the training-mode and
-// stage-1-method decisions — is already recorded in
+// Redoes the VDResampler hit summaries and training fcls from the ROOT hit dumps written by
+// VDResamplerConfigure, after the TRAINING PLAN has been edited (rMax, trainingThreshold, stage
+// mode, curriculum, architecture, ...). VDResamplerConfigure must make a full pass over a dataset;
+// the dump keeps what that pass found, so it does not have to be repeated. Takes a LIST of dumps,
+// one per data source, so one job redoes a whole campaign.
+//
+// For each dump, the downstream-going hits on the plan's VD are counted per species, in total and
+// inside the species' rMax, and
 //   etc.mu2e.STMVDResamplerConfigure_VD<id>_hitSummary.<ver>.<run6>_<src8>.txt
-// So when only the TRAINING PLAN changes (curriculum, batch schedule, architecture, ...), the fcls
-// can be regenerated straight from that summary. Takes a LIST of summaries, so one job re-emits
-// every source of a campaign at once; each is independent and carries its own data source.
+// and the training fcls are written, REPLACING existing ones of the same name. For the same plan
+// they are the same as those VDResamplerConfigure wrote with the dump. The fcl of a species that is
+// no longer trained is not deleted.
 //
-// The summary is strictly an INPUT here: this module never rewrites it. Only the hit-counting job
-// has the information to produce one, and the recorded TrainingMode / Stage1Method are taken as
-// given rather than re-derived, so a plan edit cannot silently flip an already-trained particle's
-// stage mode and orphan its model files.
+// versionTag, VD id, dataSourceTag and runNumber are recovered from the dump's FILE NAME: they
+// identify the dataset, which a plan change does not alter. The names of the summary and the models
+// therefore do not change either, so models trained before the plan change can still be found by
+// the generate side:
+//   * If rMax changed, it stops: the model and the summary both record rMax, and must agree.
+//   * If the stage mode changed, it stops: the model it looks for has another name.
+//   * If the peak tags (SBDMpeakTag*) changed, the old model must NOT be used, and nothing stops
+//     it: the generate side takes the tags from the plan, so the class labels would be wrong.
+//   * If only training settings changed (architecture, curriculum, ...), it uses the old model.
+//     The result is valid, because the network and the bases are read from the model file, but
+//     nothing reports that the model was not trained with the current plan. Re-train to apply
+//     such a change.
 //
-// versionTag, VD id, dataSourceTag and runNumber are recovered from the summary FILE NAME (the same
-// four components VDResamplerGenerateMix parses back), so they cannot drift from the models the
-// summary describes. Everything else — plan resolution, key ordering, file naming, the emitted text
-// — is shared with VDResamplerConfigure via VDResamplerConfigureCommon.hh.
+// Breaking change, Dec. 2026: hitSummaryFiles, which listed existing hit summaries (.txt) that were
+// read and never rewritten, is replaced by hitDumpFiles, which lists the ROOT dumps. The summaries
+// are now an output.
 //
 // No ART input: run it with an EmptyEvent source; all the work happens in endJob().
 // Yongyi Wu, Aug. 2026
@@ -45,6 +56,7 @@
 #include "Offline/GeneralUtilities/inc/ParameterSetFromFile.hh"
 #include "Offline/STMMC/inc/VDResamplerConfigureCommon.hh"
 #include "Offline/STMMC/inc/VDResamplerNameHelper.hh"
+#include "Offline/STMMC/inc/VDResamplerPtotResampler.hh" // forEachDownstreamHitRoot
 
 namespace mu2e {
 
@@ -53,20 +65,21 @@ namespace mu2e {
       using Name=fhicl::Name;
       using Comment=fhicl::Comment;
       struct Config {
-        fhicl::Sequence<std::string> hitSummaryFiles{Name("hitSummaryFiles"),
-          Comment("Existing hit summaries (.txt) written by VDResamplerConfigure, one per data "
-                  "source; all of them are processed in a single job. Read-only: this module never "
-                  "rewrites them. Each NAME supplies that source's versionTag, VirtualDetectorID, "
-                  "dataSourceTag and runNumber, so every entry must keep the "
-                  "etc.mu2e.STMVDResamplerConfigure_VD<id>_hitSummary.<ver>.<run6>_<src8>.txt "
-                  "convention.")};
+        fhicl::Sequence<std::string> hitDumpFiles{Name("hitDumpFiles"),
+          Comment("ROOT hit dumps written by VDResamplerConfigure (doROOTDump), one per data "
+                  "source; all of them are processed in a single job. Each NAME supplies that "
+                  "source's versionTag, VirtualDetectorID, dataSourceTag and runNumber, so every "
+                  "entry must keep the "
+                  "nts.<owner>.STMVDResamplerConfigure_VD<id>_hitDump.<ver>.<run6>_<src8>.root "
+                  "convention. The tree is common_training_config.TreeName of the plan.")};
         fhicl::Atom<std::string> trainingPlanFile{Name("trainingPlanFile"),
           Comment("Required fhicl guideline file with per-(source,pdg) training configuration. The "
-                  "point of this module is to re-emit fcls after editing it.")};
+                  "point of this module is to redo the summaries and fcls after editing it.")};
         fhicl::Atom<std::string> VDResamplerDir{Name("VDResamplerDir"),
-          Comment("Directory the generated fcls should point at for model (.dat) files. Must match "
-                  "where the training jobs will write, since these paths are baked into the fcls. "
-                  "Defaults to empty, meaning no prefix — the training job's working directory."), ""};
+          Comment("Directory to write the summaries into, and the one the generated fcls point at "
+                  "for model (.dat) files. Must match where the training jobs will write, since "
+                  "these paths are baked into the fcls. Defaults to empty, meaning no prefix — the "
+                  "job's working directory."), ""};
         fhicl::Atom<std::string> fclDir{Name("fclDir"),
           Comment("Directory to write the generated fhicl files into. Defaults to empty, which "
                   "falls back to VDResamplerDir (and, if that is empty too, to this job's working "
@@ -78,10 +91,18 @@ namespace mu2e {
       void analyze(const art::Event&) override {}   // no ART input; everything happens in endJob()
       void endJob() override;
     private:
-      // Re-emit every particle in one summary. Returns the number of fcls written.
-      std::size_t reconfigureSource(const std::string& hitSummaryFile);
+      // What the name of a dump says about it.
+      struct Source {
+        std::string dumpFile;
+        std::string versionTag, dataSourceTag;
+        int vdId = 0;
+        int runNumber = 0;
+      };
 
-      std::vector<std::string> hitSummaryFiles;
+      // Redo the summary and the fcls of one source. Returns the number of fcls written.
+      std::size_t reconfigureSource(const Source& source);
+
+      std::vector<Source> sources;
       std::string trainingPlanFile;
       std::string VDResamplerDir;
       std::string fclDir;
@@ -91,14 +112,9 @@ namespace mu2e {
 
   VDResamplerReconfigure::VDResamplerReconfigure(const Parameters& conf) :
     art::EDAnalyzer(conf),
-    hitSummaryFiles(conf().hitSummaryFiles()),
     trainingPlanFile(conf().trainingPlanFile()),
     VDResamplerDir(conf().VDResamplerDir()),
     fclDir(conf().fclDir()) {
-
-    if (hitSummaryFiles.empty())
-      throw cet::exception("VDResamplerReconfigure")
-        << "hitSummaryFiles is empty; there is nothing to re-emit.";
 
     // Load and validate the training plan up front, so a bad plan fails before any file is written.
     if (trainingPlanFile.empty())
@@ -110,88 +126,83 @@ namespace mu2e {
         << "trainingPlanFile " << trainingPlanFile << " has no 'common_training_config' table.";
     commonConfig = trainingPlan.get<fhicl::ParameterSet>("common_training_config");
     VDResampler::requireCommonKeys(commonConfig, trainingPlanFile, "VDResamplerReconfigure");
+    const int planVDID = commonConfig.get<int>("VirtualDetectorID");
+
+    // Check every name up front too, for the same reason.
+    for (const std::string& dumpFile : conf().hitDumpFiles()) {
+      Source source;
+      source.dumpFile = dumpFile;
+      if (!VDResampler::parseRootDumpFileName(dumpFile, source.versionTag, source.vdId,
+                                              source.dataSourceTag, source.runNumber))
+        throw cet::exception("VDResamplerReconfigure")
+          << "ROOT dump file name does not match the expected "
+          << "nts.<owner>.STMVDResamplerConfigure_VD<id>_hitDump.<ver>.<run6>_<src8>.root convention: "
+          << dumpFile;
+      // The dump holds the hits of one VD, so the plan must be for that same VD.
+      if (source.vdId != planVDID)
+        throw cet::exception("VDResamplerReconfigure")
+          << "ROOT dump " << dumpFile << " is for VD" << source.vdId
+          << " but common_training_config.VirtualDetectorID in " << trainingPlanFile
+          << " is " << planVDID << ".";
+      // Two dumps of the same source would write the same output files.
+      for (const Source& other : sources)
+        if (other.dataSourceTag == source.dataSourceTag && other.runNumber == source.runNumber
+            && other.versionTag == source.versionTag)
+          throw cet::exception("VDResamplerReconfigure")
+            << "hitDumpFiles entries " << other.dumpFile << " and " << dumpFile
+            << " have the same version, run and data source, so they would write the same hit "
+            << "summary. Merge the dumps (hadd) if they are parts of one dataset.";
+      sources.push_back(source);
+    }
+    if (sources.empty())
+      throw cet::exception("VDResamplerReconfigure")
+        << "hitDumpFiles is empty; there is nothing to redo.";
   }
 
   void VDResamplerReconfigure::endJob() {
-    // Each summary is independent: it carries its own data source, and versionTag is resolved
-    // per-source, so the emit context is rebuilt for every one. A malformed summary aborts the
-    // whole job rather than leaving a half-regenerated set of fcls behind.
+    // Each dump is independent. A failure aborts the whole job.
     std::size_t totalFcls = 0;
-    for (const std::string& hitSummaryFile : hitSummaryFiles)
-      totalFcls += reconfigureSource(hitSummaryFile);
+    for (const Source& source : sources)
+      totalFcls += reconfigureSource(source);
 
     mf::LogInfo("VDResamplerReconfigure")
-      << "Re-emitted " << totalFcls << " training fcl(s) from " << hitSummaryFiles.size()
-      << " hit summary file(s) using plan " << trainingPlanFile << ".";
+      << "Wrote " << sources.size() << " hit summary file(s) and " << totalFcls
+      << " training fcl(s) using plan " << trainingPlanFile << ".";
   }
 
-  std::size_t VDResamplerReconfigure::reconfigureSource(const std::string& hitSummaryFile) {
-    // Recover (versionTag, VD id, dataSourceTag, runNumber) from the summary FILE NAME — the same
-    // four components VDResamplerGenerateMix parses back out of it. Taking them from the name
-    // rather than from the plan is what keeps the regenerated fcls pointing at the very models this
-    // summary describes, even if the plan's versionTag/runNumber have since moved on.
-    std::string versionTag, dataSourceTag;
-    int summaryVDID = 0;
-    int runNumber = 0;
-    if (!VDResampler::parseSummaryFileName(hitSummaryFile, versionTag, summaryVDID, dataSourceTag, runNumber))
-      throw cet::exception("VDResamplerReconfigure")
-        << "Hit summary file name does not match the expected "
-        << "etc.mu2e.STMVDResamplerConfigure_VD<id>_hitSummary.<ver>.<run6>_<src8>.txt convention: "
-        << hitSummaryFile;
-
-    const std::vector<VDResampler::SummaryRow> rows =
-      VDResampler::readHitSummary(hitSummaryFile, "VDResamplerReconfigure");
-
-    // Build the emit context from the plan, then override the four naming components with the ones
-    // recovered above. makeEmitContext() would otherwise take versionTag/runNumber from the plan,
-    // which is exactly the drift we are avoiding.
+  std::size_t VDResamplerReconfigure::reconfigureSource(const Source& source) {
+    // Build the emit context from the plan, then override the version and the run with those in the
+    // dump's name.
     VDResampler::EmitContext ctx =
-      VDResampler::makeEmitContext(commonConfig, dataSourceTag, trainingPlanFile,
+      VDResampler::makeEmitContext(commonConfig, source.dataSourceTag, trainingPlanFile,
                                    VDResamplerDir, fclDir, "VDResamplerReconfigure");
-    ctx.versionTag  = versionTag;
-    ctx.runNumber   = runNumber;
-    ctx.generatedBy = "VDResamplerReconfigure_module.cc (from " + hitSummaryFile + ")";
-
-    // The VD id in the summary name must match the plan's, otherwise the plan being applied was
-    // written for a different detector than the models this summary points at.
-    if (static_cast<unsigned long>(summaryVDID) != ctx.virtualDetectorID)
-      throw cet::exception("VDResamplerReconfigure")
-        << "Summary file " << hitSummaryFile << " is for VD" << summaryVDID
-        << " but common_training_config.VirtualDetectorID in " << trainingPlanFile
-        << " is " << ctx.virtualDetectorID << ".";
+    if (VDResampler::checkedVersionTag(ctx.versionTag) != source.versionTag
+        || ctx.runNumber != source.runNumber)
+      mf::LogWarning("VDResamplerReconfigure")
+        << "ROOT dump " << source.dumpFile << " has version " << source.versionTag << " and run "
+        << source.runNumber << ", but the plan has version " << ctx.versionTag << " and run "
+        << ctx.runNumber << " for " << source.dataSourceTag << ". Using those of the dump.";
+    ctx.versionTag  = source.versionTag;
+    ctx.runNumber   = source.runNumber;
+    ctx.generatedBy = "VDResamplerReconfigure_module.cc (from " + source.dumpFile + ")";
 
     mf::LogInfo("VDResamplerReconfigure")
-        << "Re-emitting training fcls for VD" << summaryVDID << " " << dataSourceTag
-        << " (version " << versionTag << ", run " << runNumber << ") from " << hitSummaryFile
-        << ": " << rows.size() << " trained particle(s), plan " << trainingPlanFile << ".";
+        << "Redoing the hit summary and training fcls for VD" << source.vdId << " "
+        << source.dataSourceTag << " (version " << source.versionTag << ", run " << source.runNumber
+        << ") from " << source.dumpFile << ":" << ctx.treeName << ", plan " << trainingPlanFile << ".";
 
-    for (const VDResampler::SummaryRow& row : rows) {
-      // Resolve this particle's plan entry (pdg.<source> -> pdg.default -> default.default), then
-      // emit with the stage mode / stage-1 method AS RECORDED in the summary.
-      const fhicl::ParameterSet entry =
-        VDResampler::resolvePlanEntry(trainingPlan, dataSourceTag, row.pdgId, "VDResamplerReconfigure");
+    VDResampler::HitCounter counter(trainingPlan, source.dataSourceTag, "VDResamplerReconfigure");
+    VDResampler::forEachDownstreamHitRoot(
+      source.dumpFile, ctx.treeName, ctx.virtualDetectorID, "VDResamplerReconfigure",
+      [&counter](int pdgId, double x, double y, double, double, double, double, double) {
+        counter.count(pdgId, x, y);
+      });
+    if (counter.species().empty())
+      throw cet::exception("VDResamplerReconfigure")
+        << "ROOT dump " << source.dumpFile << " has no hits on VD" << source.vdId << " with pz>0.";
 
-      // A plan edit that changes a particle's stage mode cannot be honoured here: the summary and
-      // the existing model files were built the other way. Warn rather than throw, since the rest
-      // of the plan's changes are still applied correctly.
-      if (entry.has_key("SBDMuseTwoStageTraining")
-          && entry.get<bool>("SBDMuseTwoStageTraining") != row.useTwoStage)
-        mf::LogWarning("VDResamplerReconfigure")
-          << "Plan sets SBDMuseTwoStageTraining=" << entry.get<bool>("SBDMuseTwoStageTraining")
-          << " for pdg " << row.pdgId << ", but " << hitSummaryFile << " records it as "
-          << (row.useTwoStage ? "two-stage" : "single-stage")
-          << ". Keeping the summary's value so the generated fcl stays consistent with the model "
-          << "file names; re-run VDResamplerConfigure over the data to change the stage mode.";
-
-      const std::string fclFile =
-        VDResampler::emitOneTrainingFcl(entry, ctx, row.pdgId, row.hitCount,
-                                        row.useTwoStage, row.stage1Method, "VDResamplerReconfigure");
-      mf::LogInfo("VDResamplerReconfigure")
-        << "  pdg " << row.pdgId << " (" << row.hitCount << " hits, "
-        << (row.useTwoStage ? "two-stage" : "all-at-once") << "): " << fclFile;
-    }
-
-    return rows.size();
+    return VDResampler::writeSummaryAndTrainingFcls(trainingPlan, ctx, counter.species(),
+                                                    "VDResamplerReconfigure");
   }
 
 }; // end namespace mu2e

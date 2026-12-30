@@ -9,18 +9,27 @@
 // A breakdown of the per-particle hit counts is written to
 //   etc.mu2e.STMVDResamplerConfigure_VD<id>_hitSummary.<ver>.<run6>_<src8>.txt
 // which the generator (VDResamplerGenerateMix) parses to recover ver/id/src/run and rebuild the
-// model names via the SAME shared helper. Per-particle training config (momentum basis, curriculum,
-// ...) is resolved from the training plan; common_training_config supplies the shared VD geometry,
-// versionTag, runNumber, and the training-source selection (trainingFromROOTFile).
+// model names via the SAME shared helper. Per-particle training config (rMax, momentum basis,
+// curriculum, ...) is resolved from the training plan; common_training_config supplies the VD id and
+// z, versionTag, runNumber, trainingThreshold, and the training-source selection
+// (trainingFromROOTFile).
+//
+// With doROOTDump the hits are also written to a ROOT tree. The dump does not depend on the plan's
+// per-particle rMax: it keeps every hit except those removed by dumpFilters. So after a plan
+// change (rMax included), VDResamplerReconfigure redoes the summary and the fcls from the dump
+// and this pass over the dataset does not have to be repeated.
+//
+// Breaking changes, Dec. 2026: the common VDr is replaced by an rMax in every entry of the plan, and
+// trainingThreshold is read from the plan's common_training_config instead of this module's fcl.
 // Yongyi Wu, Mar. 2026
 
 // stdlib includes
 #include <cmath>
-#include <iostream>
-#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
-#include <map>
 
 // art includes
 #include "art/Framework/Core/EDAnalyzer.h"
@@ -34,6 +43,7 @@
 // fhicl includes
 #include "canvas/Utilities/InputTag.h"
 #include "fhiclcpp/types/Atom.h"
+#include "fhiclcpp/types/Sequence.h"
 
 // message handling
 #include "messagefacility/MessageLogger/MessageLogger.h"
@@ -44,12 +54,10 @@
 #include "Offline/GeneralUtilities/inc/ParameterSetFromFile.hh"
 #include "Offline/MCDataProducts/inc/SimParticle.hh"
 #include "Offline/MCDataProducts/inc/StepPointMC.hh"
-#include "Offline/STMMC/inc/VDResamplerPtotResampler.hh" // parseStage1Method (validation)
-#include "Offline/STMMC/inc/VDResamplerNameHelper.hh"     // summaryFileName / modelFileName / rootDumpFileName
-#include "Offline/STMMC/inc/VDResamplerConfigureCommon.hh" // plan resolution + fcl emission (shared)
+#include "Offline/STMMC/inc/VDResamplerNameHelper.hh"     // rootDumpFileName
+#include "Offline/STMMC/inc/VDResamplerConfigureCommon.hh" // plan resolution, hit counting, summary + fcl writing (shared)
 
 #include "fhiclcpp/ParameterSet.h"
-#include "fhiclcpp/exception.h"
 
 // ROOT includes
 #include "art_root_io/TFileService.h"
@@ -58,11 +66,22 @@
 typedef unsigned long VolumeId_type;
 
 namespace mu2e {
-  // Plan resolution, the two-stage / stage1Method decision, and fcl emission now live in
-  // VDResamplerConfigureCommon.hh so a re-emit job can regenerate the training fcls from an
-  // existing hit summary without re-running this module's event loop. Writing the summary stays
-  // here: it needs the hit counts, which only this pass over the data can produce.
+  // Plan resolution, hit counting, and the writing of the summary and the fcls live in
+  // VDResamplerConfigureCommon.hh, shared with VDResamplerReconfigure.
   using VDResampler::EmitContext;
+
+  namespace {
+    // A hit that a filter matches is left out of the ROOT dump. The filters affect only the dump,
+    // not the summary: the summary always uses the downstream-going hits inside rMax.
+    // To add a filter, add its name and condition here.
+    using DumpFilterCondition = std::function<bool(const StepPointMC&)>;
+    const std::map<std::string, DumpFilterCondition>& knownDumpFilters() {
+      static const std::map<std::string, DumpFilterCondition> filters = {
+        {"upstreamGoing", [](const StepPointMC& step) { return step.momentum().z() <= 0; }}
+      };
+      return filters;
+    }
+  }
 
   class VDResamplerConfigure : public art::EDAnalyzer {
     public:
@@ -71,31 +90,37 @@ namespace mu2e {
       struct Config {
         fhicl::Atom<art::InputTag> StepPointMCsTag{Name("StepPointMCsTag"), Comment("Tag identifying the StepPointMCs")};
         fhicl::Atom<art::InputTag> SimParticlemvTag{Name("SimParticlemvTag"), Comment("Tag identifying the SimParticlemv")};
-        // VirtualDetectorID (and VDz0/VDr) are NOT module parameters: they come from the training
-        // plan's common_training_config, the single source of truth used both to filter hits here
-        // and to configure the generated training fcls.
+        // VirtualDetectorID, VDz0 and trainingThreshold are NOT module parameters: they come from
+        // the training plan's common_training_config, the single source of truth used both to
+        // filter hits here and to configure the generated training fcls.
         fhicl::Atom<std::string> VDResamplerDir{Name("VDResamplerDir"), Comment("Directory to store the generated summary (.txt) and model files. Defaults to empty, meaning no directory is prefixed and files land in the current working directory — on the grid, the job's local sandbox."), ""};
         fhicl::Atom<std::string> fclDir{Name("fclDir"), Comment("Directory to store the generated fhicl files"), ""};
-        fhicl::Atom<std::string> dataSourceTag{Name("dataSourceTag"), Comment("A tag to distinguish different data sources, will be appended to the generated fcl and csv files (EleBeam, MuBeam, TargetStops1809, or Neutrals)")};
-        fhicl::Atom<int> trainingThreshold{Name("trainingThreshold"), Comment("Minimum number of hits for a particle type to be included in the training"), 100};
+        fhicl::Atom<std::string> dataSourceTag{Name("dataSourceTag"), Comment("A tag to distinguish different data sources, will be appended to the generated fcl and csv files (EleBeam, MuBeam, TargetStops1809, Neutrals, TargetStops844, or TargetStops347)")};
         fhicl::Atom<std::string> trainingPlanFile{Name("trainingPlanFile"), Comment("Required fhicl guideline file with per-(source,pdg) training configuration (e.g. stage1Method). See resolveStage1Method for the lookup order.")};
-        fhicl::Atom<bool> doROOTDump{Name("doROOTDump"), Comment("Whether to dump the VD hit info into a ROOT file for debugging and analysis"), true};
+        fhicl::Atom<bool> doROOTDump{Name("doROOTDump"), Comment("Whether to dump the VD hit info into a ROOT file. The dump is the input of the training, of the pTotal resampler and of VDResamplerReconfigure."), true};
+        fhicl::Sequence<std::string> dumpFilters{Name("dumpFilters"), Comment("Names of the filters that leave hits out of the ROOT dump. Known: upstreamGoing (pz <= 0). An empty list keeps every hit."), std::vector<std::string>{"upstreamGoing"}};
       };
       using Parameters = art::EDAnalyzer::Table<Config>;
       explicit VDResamplerConfigure(const Parameters& conf);
       void analyze(const art::Event& e);
       void endJob();
     private:
+      struct DumpFilter {
+        std::string name;
+        DumpFilterCondition matches;
+        std::map<int, long> nDropped; // pdgId -> hits left out of the dump by this filter
+      };
       art::ProductToken<StepPointMCCollection> StepPointMCsToken;
       art::ProductToken<SimParticleCollection> SimParticlemvToken;
       std::string VDResamplerDir;
       std::string fclDir;
       std::string dataSourceTag;
-      int trainingThreshold;
       std::string trainingPlanFile;
       bool doROOTDump;
+      std::vector<DumpFilter> dumpFilters; // a hit is dropped, and counted, by the first match
+      long nDumped = 0;
       // Training plan, loaded once in the constructor so analyze() can filter on the plan's VD id.
-      // common_training_config is the single source of truth for VirtualDetectorID / VDz0 / VDr.
+      // common_training_config is the single source of truth for VirtualDetectorID / VDz0.
       fhicl::ParameterSet trainingPlan;
       fhicl::ParameterSet commonConfig;
       // Everything the shared fcl emitter needs, resolved once in the constructor.
@@ -103,8 +128,9 @@ namespace mu2e {
       // VD id is mirrored out of emitCtx because analyze() filters hits on it; the rest of the
       // geometry / versioning lives in emitCtx and is read from there by the shared emitter.
       VolumeId_type VirtualDetectorID = 0;
-      std::string versionTag;         // this source's tag; also used for the summary file name
-      int runNumber = 0;              // 6-digit sequencer field in the summary file name
+      // Downstream-going hits on the VD per species, in total and inside the plan's rMax.
+      // Created once the plan is loaded.
+      std::unique_ptr<VDResampler::HitCounter> hitCounter;
       GlobalConstantsHandle<ParticleDataList> pdt;
       int pdgId = 0;
       double x = 0.0, y = 0.0, z = 0.0, px = 0.0, py = 0.0, pz = 0.0, mass = 0.0, E = 0.0, time = 0.0;
@@ -115,7 +141,6 @@ namespace mu2e {
       int nRejectedHitsWrongVD = 0;   // virtualdetectorId != VirtualDetectorID
       int nRejectedHitsBackward = 0;  // right VD, but pz <= 0 (upstream-going)
       TTree* ttree = nullptr;
-      std::map<int, int> pdgIds; // <id, count>
   };
 
   VDResamplerConfigure::VDResamplerConfigure(const Parameters& conf) :
@@ -125,13 +150,23 @@ namespace mu2e {
     VDResamplerDir(conf().VDResamplerDir()),
     fclDir(conf().fclDir()),
     dataSourceTag(conf().dataSourceTag()),
-    trainingThreshold(conf().trainingThreshold()),
     trainingPlanFile(conf().trainingPlanFile()),
     doROOTDump(conf().doROOTDump()) {
 
+    for (const std::string& name : conf().dumpFilters()) {
+      const auto it = knownDumpFilters().find(name);
+      if (it == knownDumpFilters().end()) {
+        cet::exception e("VDResamplerConfigure");
+        e << "Unknown dump filter \"" << name << "\" in dumpFilters. Known filters:";
+        for (const auto& known : knownDumpFilters()) e << " " << known.first;
+        throw e;
+      }
+      dumpFilters.push_back(DumpFilter{name, it->second, {}});
+    }
+
     // Load the (required) training-plan guideline file once, up front. common_training_config is
-    // the single source of truth for the VD geometry (id/z0/r), used both to filter hits in
-    // analyze() and to configure the generated training fcls in endJob(). All three are required.
+    // the single source of truth for the VD geometry (id/z0), used both to filter hits in
+    // analyze() and to configure the generated training fcls in endJob(). Both are required.
     if (trainingPlanFile.empty())
         throw cet::exception("VDResamplerConfigure")
             << "trainingPlanFile is required but empty.";
@@ -148,11 +183,10 @@ namespace mu2e {
     // is unchanged.
     emitCtx = VDResampler::makeEmitContext(commonConfig, dataSourceTag, trainingPlanFile,
                                            VDResamplerDir, fclDir, "VDResamplerConfigure");
-    // analyze() filters hits on the plan's VD id, and endJob() names the summary file from the
-    // versioning fields; everything else the emitter needs stays in emitCtx.
-    versionTag        = emitCtx.versionTag;
-    runNumber         = emitCtx.runNumber;
+    // analyze() filters hits on the plan's VD id; everything else the emitter needs stays in emitCtx.
     VirtualDetectorID = static_cast<VolumeId_type>(emitCtx.virtualDetectorID);
+    hitCounter = std::make_unique<VDResampler::HitCounter>(trainingPlan, dataSourceTag,
+                                                           "VDResamplerConfigure");
 
     if (doROOTDump) {
         art::ServiceHandle<art::TFileService> tfs;
@@ -188,7 +222,19 @@ namespace mu2e {
       virtualdetectorId = step.virtualDetectorId();
       pz = step.momentum().z();
 
-      if (doROOTDump) {
+      // The first filter that matches drops the hit from the dump.
+      bool dumpHit = doROOTDump;
+      if (dumpHit) {
+        for (DumpFilter& filter : dumpFilters) {
+          if (filter.matches(step)) {
+            ++filter.nDropped[pdgId];
+            dumpHit = false;
+            break;
+          }
+        }
+      }
+
+      if (dumpHit) {
           time = step.time();
           x = step.position().x();
           y = step.position().y();
@@ -201,6 +247,7 @@ namespace mu2e {
             throw cet::exception("LogicError", "Energy is negative");
 
           ttree->Fill();
+          ++nDumped;
       }
 
       // Filter hits on the virtual detector ID and pz, counting the two rejection reasons
@@ -221,108 +268,60 @@ namespace mu2e {
         continue;
       }
 
-      // Count the number of hits for each particle type for the summary
-      if (pdgIds.find(pdgId) != pdgIds.end())
-        pdgIds[pdgId] += 1;
-      else
-        pdgIds.emplace(std::make_pair(pdgId, 1));
+      // Count the hit for the summary, in total and if inside this species' rMax
+      hitCounter->count(pdgId, step.position().x(), step.position().y());
     };
     return;
   };
 
   void VDResamplerConfigure::endJob() {
-    // Category has no spaces: it is a fcl routing key, so destinations.*.categories cannot
-    // address one that does.
-    mf::LogInfo log("VDResamplerConfigure");
-    log << "========= Particle Summary =========\n";
-    for (auto part : pdgIds)
-      log << "PDGID " << part.first << ": " << part.second << "\n";
-    log << "====================================\n";
-    // Hit-level counts, matching the per-particle counts above (analyze() loops over StepPointMCs,
-    // so one art event can contribute several). Accepted + rejected = every hit examined.
-    int nAcceptedHits = 0;
-    for (const auto& part : pdgIds) nAcceptedHits += part.second;
-    const int nRejectedHits = nRejectedHitsWrongVD + nRejectedHitsBackward;
-    log << "Accepted hits (VD" << VirtualDetectorID << ", pz>0): " << nAcceptedHits << "\n";
-    log << "Rejected hits: " << nRejectedHits
-        << " (wrong VD: " << nRejectedHitsWrongVD
-        << ", backward-going on VD" << VirtualDetectorID << ": " << nRejectedHitsBackward << ")\n";
-
-    // store a summary of the number of hits for each particle type in a comma-separated .txt file
-    // for reference, all particles are included, but the particle types with hits below the training
-    // threshold are marked with an asterisk in the TrainingMode column to indicate they are NOT trained.
-    // Summary name embeds versionTag + VD id + dataSourceTag + runNumber (see VDResamplerNameHelper).
-    // The generator parses all four back out of this file name, so it MUST be built via the shared helper.
-    std::string summaryFile =
-      VDResampler::detail::dirPrefix(VDResamplerDir)
-      + VDResampler::summaryFileName(versionTag, VirtualDetectorID, dataSourceTag, runNumber);
-    std::ofstream sumOutFile(summaryFile);
-    if (!sumOutFile)
-        throw cet::exception("VDResamplerConfigure::endJob") << "Cannot open file " << summaryFile;
+    {
+      // Category has no spaces: it is a fcl routing key, so destinations.*.categories cannot
+      // address one that does.
+      mf::LogInfo log("VDResamplerConfigure");
+      log << "========= Particle Summary =========\n";
+      long nAcceptedHits = 0, nSelectedHits = 0;
+      for (const auto& [pdg, s] : hitCounter->species()) {
+        log << "PDGID " << pdg << ": " << s.nAll << ", of which " << s.nSelected
+            << " inside rMax " << s.rMax << " mm\n";
+        nAcceptedHits += s.nAll;
+        nSelectedHits += s.nSelected;
+      }
+      log << "====================================\n";
+      // Hit-level counts, matching the per-particle counts above (analyze() loops over
+      // StepPointMCs, so one art event can contribute several). Accepted + rejected = every hit
+      // examined.
+      const int nRejectedHits = nRejectedHitsWrongVD + nRejectedHitsBackward;
+      log << "Accepted hits (VD" << VirtualDetectorID << ", pz>0): " << nAcceptedHits
+          << ", of which inside the species' rMax: " << nSelectedHits << "\n";
+      log << "Rejected hits: " << nRejectedHits
+          << " (wrong VD: " << nRejectedHitsWrongVD
+          << ", backward-going on VD" << VirtualDetectorID << ": " << nRejectedHitsBackward << ")\n";
+      if (doROOTDump) {
+        log << "Hits written to the ROOT dump: " << nDumped << "\n";
+        for (const DumpFilter& filter : dumpFilters) {
+          log << "Hits dropped by dump filter " << filter.name << ":";
+          if (filter.nDropped.empty()) log << " none";
+          for (const auto& [pdg, n] : filter.nDropped) log << " " << n << " (PDGID " << pdg << ")";
+          log << "\n";
+        }
+      }
+    }
 
     // The ROOT dump this job writes is named by services.TFileService.fileName (set at launch,
     // outside this module). Log the recommended, version-consistent name so it matches the models.
-    mf::LogInfo("VDResamplerConfigure::endJob")
+    mf::LogInfo("VDResamplerConfigure")
         << "Recommended TFileService.fileName for this job's ROOT dump: "
-        << VDResampler::rootDumpFileName(versionTag, VirtualDetectorID, dataSourceTag, runNumber)
-        << " (set services.TFileService.fileName to keep it version-consistent).";
+        << VDResampler::rootDumpFileName(emitCtx.versionTag, static_cast<int>(VirtualDetectorID),
+                                         dataSourceTag, emitCtx.runNumber)
+        << " (VDResamplerReconfigure recovers the version, run and source from this name).";
 
-    // trainingPlan / commonConfig were loaded (and their required keys validated) in the
-    // constructor, and emitCtx was resolved from them there — it carries the VD geometry, the
-    // versioning fields, and trainingFromROOT, which selects the training path for EVERY
-    // generated job:
+    // The hit summary, and one training fcl per trained species. emitCtx.trainingFromROOT selects
+    // the training path for EVERY generated job:
     //   true  -> VDResamplerTrainFromRoot module + EmptyEvent source, reading InputRootFile.
     //   false -> VDResamplerTrain module + the ART data source (StepPointMCs/SimParticles tags).
-
-    // Fixed 4-column schema (every row has the same field count for easy parsing):
-    //   PDGID, HitCount, TrainingMode (1=all-at-once, 2=two-stage, *=below threshold, not trained),
-    //   Stage1Method (DIFFUSION/INVERSE_CDF/... for two-stage; '-' otherwise).
-    sumOutFile << "PDGID,HitCount,TrainingMode,Stage1Method\n";
-
-    for (const auto& part : pdgIds) {
-      const int pdg   = part.first;
-      const int nHits = part.second;
-      sumOutFile << pdg << "," << nHits;
-
-      if (nHits < trainingThreshold) {
-        // Below threshold: not trained. Keep the 4-column schema (TrainingMode='*', Stage1Method='-').
-        sumOutFile << ",*,-\n";
-        mf::LogWarning("VDResamplerConfigure::endJob") << "Particle type with PDGID " << pdg
-            << " has only " << nHits << " hits, which is below the training threshold of "
-            << trainingThreshold << ". This particle type will NOT be included in the training.";
-        continue;
-      }
-
-      // Resolve this particle's plan entry (pdg.<source> -> pdg.default -> default.default). The
-      // entry already carries the @table::-expanded SBDM* keys plus SBDMuseTwoStageTraining /
-      // SBDMmomentumBasis / stage1Method.
-      const fhicl::ParameterSet entry =
-        VDResampler::resolvePlanEntry(trainingPlan, dataSourceTag, pdg, "VDResamplerConfigure::endJob");
-      const bool useTwoStageTraining = VDResampler::resolveUseTwoStage(entry, nHits);
-      // stage1Method (the V2 two-stage stage-1 pTotal source) is only meaningful for a two-stage
-      // model; resolve/validate it only then. Single-stage rows write "-" in the summary column.
-      const std::string stage1Method = useTwoStageTraining
-        ? VDResampler::resolveStage1Method(trainingPlan, dataSourceTag, pdg, "VDResamplerConfigure::endJob")
-        : VDResampler::kNoStage1Method();
-
-      // Summary columns: pdgId, hitCount, stage-mode (1=all-at-once, 2=two-stage), stage1Method.
-      // VDResamplerGenerateMix reads the stage1Method column (fields[3]) only for two-stage particles.
-      sumOutFile << "," << (useTwoStageTraining ? "2" : "1") << "," << stage1Method << "\n";
-
-      // One self-contained fcl per (source, particle), via the shared emitter.
-      VDResampler::emitOneTrainingFcl(entry, emitCtx, pdg, nHits, useTwoStageTraining,
-                                      stage1Method, "VDResamplerConfigure::endJob");
-    }
-
-    // The summary is the input every downstream step reads, so a write that failed part-way
-    // (a full disk or an exhausted grid quota) must not pass as success.
-    sumOutFile.flush();
-    if (!sumOutFile.good())
-      throw cet::exception("VDResamplerConfigure::endJob")
-        << "Failed while writing the hit summary " << summaryFile
-        << "; the file is incomplete. Check available space and quota.";
-
-    return;
+    VDResampler::writeSummaryAndTrainingFcls(trainingPlan, emitCtx, hitCounter->species(),
+                                             "VDResamplerConfigure");
   };
 }; // end namespace mu2e
 

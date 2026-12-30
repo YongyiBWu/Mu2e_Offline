@@ -4,6 +4,7 @@ cet_make_library(
     LIBRARIES PUBLIC
       CLHEP::CLHEP
       messagefacility::MF_MessageLogger
+      cetlib::cetlib
       cetlib_except::cetlib_except
 )
 

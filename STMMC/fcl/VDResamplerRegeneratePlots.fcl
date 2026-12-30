@@ -50,17 +50,20 @@ physics : {
       InputRootFile : "merged.root"
       TreeName : "VDResamplerGenerator/ttree"
 
-      # Per-particle SBDMmomentumBasis / SBDMpositionBasis and the common_training_config
-      # geometry (VirtualDetectorID, VDz0, VDr) all come from here.
+      # Per-particle rMax / SBDMmomentumBasis / SBDMpositionBasis and the common_training_config
+      # geometry (VirtualDetectorID, VDz0) all come from here. It must be the plan the samples
+      # were generated with.
       trainingPlanFile : "Offline/STMMC/fcl/VDResamplerTrainingPlan.fcl"
 
       # The source these samples came from. Only the file NAME is parsed - the contents are
       # not read, so a path that no longer resolves is fine as long as the name is intact.
-      hitSummaryFile : "/pnfs/mu2e/resilient/users/yongyiwu/STMVDResampler/MDC2025ai/etc.mu2e.STMVDResamplerConfigure_VD116_hitSummary.MDC2025au.001430_00000002.txt"
+      # e.g. "<dir>/etc.mu2e.STMVDResamplerConfigure_VD136_hitSummary.MDC2025bi.001430_00000002.txt"
+      hitSummaryFile : @nil
 
       # The mother (MC truth) distribution: the SAME source ROOT file the generation job's
       # resamplerSourceRootFiles named for this source.
-      MotherRootFile : "/pnfs/mu2e/resilient/users/yongyiwu/STMVDResampler/MDC2025ai/nts.mu2e.STMVDResamplerConfigure_VD116_hitDump.MDC2025au.001430_00000002.root"
+      # e.g. "<dir>/nts.mu2e.STMVDResamplerConfigure_VD136_hitDump.MDC2025bi.001430_00000002.root"
+      MotherRootFile : @nil
       MotherTreeName : "VDResamplerTrainingSetup/ttree"
 
       # Normally unset - the tree is expected to hold one source. Uncomment to pull a single

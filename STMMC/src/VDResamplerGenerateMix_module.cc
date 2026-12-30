@@ -139,10 +139,10 @@ namespace mu2e {
                   "writes to its own output area. Overrides ModelFileDir when both are set."),
           ""
         };
-        // VirtualDetectorID, VDz0 and VDr are NOT module parameters: they come from the
-        // training plan's common_training_config, the single source of truth. VDr is baked
-        // into the inverse transforms, so a local override that disagreed with training
-        // would scale every generated position and momentum slope with nothing to flag it.
+        // VirtualDetectorID and VDz0 are NOT module parameters: they come from the training
+        // plan's common_training_config, the single source of truth. Neither is rMax: it is per
+        // particle, and comes from the RMax column of the hit summary. It is the VDr baked into
+        // the inverse transforms, so each model is checked to have been trained with that value.
         fhicl::Sequence<std::string> resamplerSourceRootFiles{
           Name("resamplerSourceRootFiles"),
           Comment("Per-source ROOT files for the pTotal resampler (the VDResamplerConfigure rootdump "
@@ -164,7 +164,7 @@ namespace mu2e {
           Name("trainingPlanFile"),
           Comment("The SAME training plan fhicl that configured the training jobs (e.g. "
                   "VDResamplerTrainingPlan.fcl). REQUIRED: it supplies the VD geometry "
-                  "(VirtualDetectorID / VDz0 / VDr) from common_training_config, so the inverse "
+                  "(VirtualDetectorID / VDz0) from common_training_config, so the inverse "
                   "transforms cannot drift from the coordinate system training used. It also "
                   "supplies the per-(pdg, source) peak-tag lines (SBDMpeakTagCenters / "
                   "SBDMpeakTagHalfWidths), which the generate side must reproduce exactly because "
@@ -223,7 +223,8 @@ namespace mu2e {
     private:
       struct ParticleModelSet {
         int pdgId = 0;
-        int hitCount = 0;
+        int hitCount = 0;      // hits inside rMax: the species' mix weight
+        double rMax = 0.0;     // from the summary; the VDr of this particle's transforms
         bool useTwoStageModel = false;
         std::unique_ptr<ScoreBasedDiffusionModel> allAtOnceModel;
         std::unique_ptr<ScoreBasedDiffusionModel> stage1Model;
@@ -258,6 +259,9 @@ namespace mu2e {
         // opened and whose hit count is therefore unknown.
         int untrainedHitCount = 0;
         int untrainedSpeciesCount = 0;
+        // Hits outside their species' rMax, trained or not. Never generated; carried only for the
+        // endJob report. Not included in the two hit counts above.
+        long outsideRMaxHitCount = 0;
         std::vector<ParticleModelSet> particles;
       };
 
@@ -282,7 +286,6 @@ namespace mu2e {
       int diffusionSteps_ = 0;
       double sdeToOdeSigmaThreshold_ = -1.0;
       double VDz0_ = 0.0;
-      double VDr_ = 0.0;
       bool doROOTDump_ = false;
       bool doValidationPlots_ = false;
       // Training plan, loaded once at construction (required). Supplies the VD geometry above
@@ -363,12 +366,12 @@ namespace mu2e {
     if (planFile.empty())
       throw cet::exception("VDResamplerGenerateMix")
         << "trainingPlanFile is required: it is where the VD geometry (VirtualDetectorID, "
-        << "VDz0, VDr) and the peak-tag lines come from.";
+        << "VDz0) and the peak-tag lines come from.";
     trainingPlan_ = ParameterSetFromFile(planFile).pSet();
     hasTrainingPlan_ = true;
 
     // Geometry from the plan's common_training_config, so it cannot drift from what training
-    // used. VDr in particular is baked into the inverse position/momentum transforms.
+    // used. The radius is per particle and is read with each summary row.
     if (!trainingPlan_.has_key("common_training_config"))
       throw cet::exception("VDResamplerGenerateMix")
         << "trainingPlanFile " << planFile << " has no 'common_training_config' table.";
@@ -376,7 +379,6 @@ namespace mu2e {
       trainingPlan_.get<fhicl::ParameterSet>("common_training_config");
     virtualDetectorID_ = common.get<int>("VirtualDetectorID");
     VDz0_ = common.get<double>("VDz0");
-    VDr_  = common.get<double>("VDr");
 
     // Model-file location: either a single directory (ModelFileDir) or a catalog of explicit paths
     // (ModelFileList). The catalog wins when both are set — on the grid each training job writes to
@@ -429,8 +431,6 @@ namespace mu2e {
       mf::LogInfo("VDResamplerGenerateMix")
         << "Loaded " << modelFileCatalog_.size() << " model file paths from " << modelFileList << ".";
     }
-
-    VDResampler::validateGeometry(VDr_, VDz0_, "VDResamplerGenerateMix");
 
     const auto& hitSummaryFiles = conf().hitSummaryFiles();
     const auto& potsPerFile = conf().potsPerFile();
@@ -638,15 +638,22 @@ namespace mu2e {
         continue; // header
       }
 
+      // Columns: PDGID, HitCount, TrainingMode, Stage1Method, RMax, HitCountAll
+      // (see VDResampler::writeSummaryAndTrainingFcls).
       const std::vector<std::string> fields = splitCSVLine(line);
-      if (fields.size() < 3) {
+      if (fields.size() < 6) {
         throw cet::exception("VDResamplerGenerateMix")
-          << "Malformed summary line in " << summaryFile << ": " << line;
+          << "Malformed summary line in " << summaryFile << ": " << line << "\n"
+          << "Expected 6 columns: PDGID,HitCount,TrainingMode,Stage1Method,RMax,HitCountAll. "
+          << "Summaries written before RMax was added have fewer; run VDResamplerReconfigure on the "
+          << "source's ROOT dump to write a new one.";
       }
 
       const int pdgId = std::stoi(fields[0]);
       const int hitCount = std::stoi(fields[1]);
       const std::string modeToken = fields[2];
+      const double rMax = std::stod(fields[4]);
+      source.outsideRMaxHitCount += std::stol(fields[5]) - hitCount;
       if (modeToken == "*") {
         // Untrained species: no model exists for it, so the mix can never produce it. Its
         // hits are deliberately kept OUT of trainedHitCount (which must count only what can
@@ -660,6 +667,8 @@ namespace mu2e {
       ParticleModelSet particle;
       particle.pdgId = pdgId;
       particle.hitCount = hitCount;
+      particle.rMax = rMax;
+      VDResampler::validateGeometry(particle.rMax, VDz0_, "VDResamplerGenerateMix");
       particle.useTwoStageModel = (modeToken == "2");
       if (modeToken != "1" && modeToken != "2") {
         throw cet::exception("VDResamplerGenerateMix")
@@ -667,11 +676,10 @@ namespace mu2e {
       }
 
       // Per-particle stage-1 method (Stage1Method column, fields[3]). Only meaningful for a
-      // two-stage model; VDResamplerConfigure writes '-' for single-stage rows (and for below-
-      // threshold '*' rows, already skipped above), so parse it ONLY when two-stage. Single-stage
-      // and older 3-column summaries default to DIFFUSION.
+      // two-stage model; the summary has '-' for single-stage rows (and for below-threshold '*'
+      // rows, already skipped above), so parse it ONLY when two-stage.
       particle.stage1Method =
-        (particle.useTwoStageModel && fields.size() > 3)
+        particle.useTwoStageModel
           ? VDResampler::parseStage1Method(fields[3], "VDResamplerGenerateMix")
           : VDResampler::Stage1Method::DIFFUSION;
       const bool useResampler = (particle.stage1Method != VDResampler::Stage1Method::DIFFUSION);
@@ -689,7 +697,7 @@ namespace mu2e {
         // resolved model file really is the one for this particle.
         VDResampler::checkPdgId(particle.stage2Model->pdgId(), pdgId,
                                 "Stage-2 model " + stage2ModelFile, "VDResamplerGenerateMix");
-        VDResampler::checkBuildConstants(particle.stage2Model->buildConstants(), VDr_, VDz0_,
+        VDResampler::checkBuildConstants(particle.stage2Model->buildConstants(), particle.rMax, VDz0_,
                                          "Stage-2 model " + stage2ModelFile, "VDResamplerGenerateMix");
 
         // Peak tags, but only for a model that was actually trained with them (its own
@@ -740,7 +748,7 @@ namespace mu2e {
               << "stage-1 method but its resamplerSourceRootFiles entry is empty.";
           particle.ptotResampler.buildFromRoot(
             resamplerRootFile, resamplerTreeName,
-            static_cast<unsigned long>(virtualDetectorID_), pdgId,
+            static_cast<unsigned long>(virtualDetectorID_), pdgId, particle.rMax,
             particle.stage1Method, "VDResamplerGenerateMix");
         } else {
           const std::string stage1ModelFile = resolveModelFile(
@@ -750,7 +758,7 @@ namespace mu2e {
           );
           VDResampler::checkPdgId(particle.stage1Model->pdgId(), pdgId,
                                   "Stage-1 model " + stage1ModelFile, "VDResamplerGenerateMix");
-          VDResampler::checkBuildConstants(particle.stage1Model->buildConstants(), VDr_, VDz0_,
+          VDResampler::checkBuildConstants(particle.stage1Model->buildConstants(), particle.rMax, VDz0_,
                                            "Stage-1 model " + stage1ModelFile, "VDResamplerGenerateMix");
         }
       } else {
@@ -761,7 +769,7 @@ namespace mu2e {
         );
         VDResampler::checkPdgId(particle.allAtOnceModel->pdgId(), pdgId,
                                 "All-at-once model " + modelFile, "VDResamplerGenerateMix");
-        VDResampler::checkBuildConstants(particle.allAtOnceModel->buildConstants(), VDr_, VDz0_,
+        VDResampler::checkBuildConstants(particle.allAtOnceModel->buildConstants(), particle.rMax, VDz0_,
                                          "All-at-once model " + modelFile, "VDResamplerGenerateMix");
       }
 
@@ -771,7 +779,7 @@ namespace mu2e {
       // basis this particle generates in, and the mother distribution is this source's own
       // file filtered to this pdgId. The label carries the full provenance recovered from
       // the summary file name (source index, tag, version, run) so a directory identifies
-      // exactly which summary produced it — sourceTag alone is one of only four enumerated
+      // exactly which summary produced it — sourceTag alone is one of a few enumerated
       // values, so summaries differing only in version or run would otherwise collide.
       if (validationDir) {
         const int validationTag = particle.useTwoStageModel ? particle.stage2Model->basisTag()
@@ -781,7 +789,7 @@ namespace mu2e {
         const std::string label = sourceLabel + "_" + sourceTag + "_" + versionTag
                                 + "_run" + VDResampler::zeroPad(runNumber, 6)
                                 + "_pdg" + VDResampler::pdgFileToken(pdgId);
-        const VDResampler::InverseParams ip{x0_, y0_, t0_, tScale_, p0_, VDr_, VDz0_};
+        const VDResampler::InverseParams ip{x0_, y0_, t0_, tScale_, p0_, particle.rMax, VDz0_};
         particle.validationPlots = std::make_unique<VDResampler::ValidationPlots>();
         // This particle's own models size the transformed axes to their training population.
         // A two-stage particle whose stage-1 is the pTotal resampler has a null stage1Model,
@@ -860,7 +868,7 @@ namespace mu2e {
       g = VDResampler::generateAllAtOnce(*modelSet.allAtOnceModel, settings, "VDResamplerGenerateMix");
     }
 
-    const VDResampler::InverseParams ip{x0_, y0_, t0_, tScale_, p0_, VDr_, VDz0_};
+    const VDResampler::InverseParams ip{x0_, y0_, t0_, tScale_, p0_, modelSet.rMax, VDz0_};
     VDResampler::invertGenerated(g, ip, x_gen_, y_gen_, z_gen_, t_gen_, px_gen_, py_gen_, pz_gen_);
 
     pdgId_ = modelSet.pdgId;
@@ -921,12 +929,15 @@ namespace mu2e {
   //
   // The figure answers "how many POTs would deliver this many hits OF THE SPECIES THIS JOB
   // CAN GENERATE", which is not the same as the job's beam exposure whenever something has
-  // been excluded. Two independent exclusions are reported alongside it so the number is
+  // been excluded. Three independent exclusions are reported alongside it so the number is
   // never read as a full-mix POT count:
   //   * disabled sources  — deliberate, via useSummaryFile. Named only: the summary is never
   //                         opened, so its hit count is unknown by construction.
   //   * untrained species — summary rows marked "*", for which no model exists. Quantified,
   //                         since the summary was read.
+  //   * hits outside rMax — deliberate, via each species' rMax in the training plan. Quantified.
+  //                         The POT figure needs no correction for them: the yield it is computed
+  //                         from counts only hits inside rMax, as does the generated sample.
   // Disabling does NOT reduce the particle count (one per event regardless), so the removed
   // source's share of the events is redistributed to the survivors: the same event count then
   // maps to MORE POTs than a full mix would, with the enabled species over-represented.
@@ -949,12 +960,14 @@ namespace mu2e {
            << "\n  => the generated sample corresponds to " << pots << " POTs.";
 
     int untrainedHits = 0, untrainedSpecies = 0;
+    long outsideRMaxHits = 0;
     for (const auto& source : sources_) {
       untrainedHits    += source.untrainedHitCount;
       untrainedSpecies += source.untrainedSpeciesCount;
+      outsideRMaxHits  += source.outsideRMaxHitCount;
     }
 
-    if (!disabledSources_.empty() || untrainedSpecies > 0) {
+    if (!disabledSources_.empty() || untrainedSpecies > 0 || outsideRMaxHits > 0) {
       report << "\n  NOTE: this sample is NOT a full physical mix, so the POT figure above is"
              << "\n  valid only for the species actually generated. At that POT count the real"
              << "\n  beam would also deliver the particles listed below, which are absent here:";
@@ -975,8 +988,11 @@ namespace mu2e {
           ? 100.0 * untrainedHits / (trainedHits + untrainedHits) : 0.0;
         report << "\n    * " << untrainedSpecies << " untrained species (marked \"*\") across the"
                << " enabled sources,\n      totalling " << untrainedHits << " hit(s) = " << frac
-               << "% of those sources' hits.";
+               << "% of those sources' hits inside rMax.";
       }
+      if (outsideRMaxHits > 0)
+        report << "\n    * " << outsideRMaxHits << " hit(s) of the enabled sources outside their"
+               << " species' rMax,\n      excluded by the training plan.";
     }
 
     mf::LogInfo("VDResamplerGenerateMix") << report.str();

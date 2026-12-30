@@ -69,3 +69,19 @@ services.TFileService.fileName : "vd_plots.root"
 # physics.analyzers.VDPlots.XYBinWidth : 10.0
 # physics.analyzers.VDPlots.ZMin : 39725.29
 # physics.analyzers.VDPlots.ZMax : 39725.31
+#
+# The cylinder that contains the STM, for choosing rMax in VDResamplerTrainingPlan.fcl: which
+# downstream-going steps enter it when extended in a straight line. See the module's header for
+# the histograms this adds. Mu2e coordinates, from STM_v11.txt:
+#   X, Y  the beam axis
+#   R     the point (-5000, 500) is sqrt(1096^2 + 500^2) = 1204.7 from the axis, rounded up.
+#         That covers the two widest pieces:
+#           the back shielding sheet, 1500 x 1000 centered at x = -3904 - 304.8, whose far
+#           corners (-4958.8, +-500) are at 1167.3;
+#           the baseplate, whose far corner (-4948.5, -261.4) is at 1076.7.
+#   ZMin  just downstream of VD136 (39725.31) and upstream of the first piece, the poly block in
+#         front of the bricks (stm.SSCFrontShield.poly1): 40325.3 - 418.219 - 238.8/2 = 39787.7
+#   ZMax  the inner face of the hall's east wall, where the back shielding sheet ends
+# Steps with r < 1210 enter almost by construction, since the cylinder starts at the VD. The
+# information is at larger r, where only inward-going particles enter.
+# physics.analyzers.VDPlots.Cylinder : { X : -3904.0  Y : 0.0  R : 1210.0  ZMin : 39730.0  ZMax : 41351.2 }

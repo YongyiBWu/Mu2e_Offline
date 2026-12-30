@@ -10,13 +10,14 @@
 //   model   : nts.mu2e.STMVDResamplerModel_VD<id>_pdg<pdgTok>_<role>.<ver>.<run6>_<src8>.dat
 //             (role: stage1/stage2/allAtOnce)
 //   ROOT    : nts.mu2e.STMVDResamplerConfigure_VD<id>_hitDump.<ver>.<run6>_<src8>.root
-//             (recommended TFileService name; module-external)
+//             (recommended TFileService name; module-external. VDResamplerReconfigure recovers the
+//             other fields from it and accepts any owner in place of "mu2e")
 // <pdgTok> is 'm<abs>' for negative pdgIds; <id> is the VD id; <src8> is dataSourceIndex() of the
 // dataSourceTag. The summary keeps its CSV *content* (comma-separated) under the .txt extension;
 // the model keeps its binary content under .dat.
 //
 // versionTag MUST NOT contain '.' — the parser splits the name on dots, so a dotted version tag
-// would be ambiguous. dataSourceTag MUST be one of the enumerated sources (see kDataSourceNames);
+// would be ambiguous. A '-' is allowed (e.g. MDC2025bg-001). dataSourceTag MUST be one of the enumerated sources (see kDataSourceNames);
 // an unrecognized tag is a hard error at encode time rather than a name the generator cannot parse.
 //
 // The producer (VDResamplerConfigure) and the consumer (VDResamplerGenerateMix) BOTH call these
@@ -54,7 +55,8 @@ inline std::string pdgFileToken(int pdgId) {
 // tag in this list is what lands in the file name, so entries may be APPENDED but never reordered
 // or removed — doing so would silently re-point every existing name at a different source.
 inline const std::vector<std::string>& dataSourceNames() {
-  static const std::vector<std::string> kNames = { "EleBeam", "MuBeam", "TargetStops1809", "Neutrals" };
+  static const std::vector<std::string> kNames = { "EleBeam", "MuBeam", "TargetStops1809", "Neutrals",
+                                                   "TargetStops844", "TargetStops347" };
   return kNames;
 }
 
@@ -97,12 +99,17 @@ inline std::string sequencerField(int runNumber, const std::string& dataSourceTa
   return zeroPad(runNumber, 6) + "_" + zeroPad(srcIndex, 8);
 }
 
-// versionTag is embedded between two dots, so a dotted tag would break parseSummaryFileName.
+// versionTag is embedded between two dots, so a dotted tag would break parseSummaryFileName. Any
+// other character outside [A-Za-z0-9_-] becomes '_'. '-' is kept because dataset versions use it
+// (e.g. MDC2025bg-001), so the generated names carry the same version as the dataset.
 inline std::string checkedVersionTag(const std::string& versionTag) {
   if (versionTag.find('.') != std::string::npos)
     throw cet::exception("VDResamplerNameHelper")
       << "versionTag \"" << versionTag << "\" must not contain '.'.";
-  return sanitizeTag(versionTag);
+  std::string s = sanitizeTag(versionTag);  // same length, so positions correspond
+  for (std::size_t i = 0; i < s.size(); ++i)
+    if (versionTag[i] == '-') s[i] = '-';
+  return s;
 }
 
 inline std::string summaryFileName(const std::string& versionTag, int virtualDetectorID,
@@ -126,28 +133,32 @@ inline std::string rootDumpFileName(const std::string& versionTag, int virtualDe
        + checkedVersionTag(versionTag) + "." + sequencerField(runNumber, dataSourceTag) + ".root";
 }
 
-// Recover (versionTag, virtualDetectorID, dataSourceTag, runNumber) from a summary file name of the
-// form ".../etc.mu2e.STMVDResamplerConfigure_VD<id>_hitSummary.<ver>.<run6>_<src8>.txt". Strips any
-// directory prefix and returns false if the pattern does not match.
+// The parser shared by parseSummaryFileName and parseRootDumpFileName below.
+namespace fileNameParsing {
+
+// Recover (versionTag, virtualDetectorID, dataSourceTag, runNumber) from a file name of the form
+// "<tier>.<owner>.STMVDResamplerConfigure_VD<id><suf>.<ver>.<run6>_<src8><ext>". Strips any
+// directory prefix and returns false if the pattern does not match. An empty `owner` accepts any.
 //
-// The name is split on '.' into exactly five fields: tier, "mu2e", description, version, sequencer
-// (the ".txt" extension is stripped first). That is unambiguous because versionTag is dot-free (see
+// The name is split on '.' into exactly five fields: tier, owner, description, version, sequencer
+// (the extension is stripped first). That is unambiguous because versionTag is dot-free (see
 // checkedVersionTag) — but the description field may itself contain underscores, so within it we
-// anchor on the fixed "STMVDResamplerConfigure_VD" prefix and "_hitSummary" suffix. The source is
+// anchor on the fixed "STMVDResamplerConfigure_VD" prefix and the suffix. The source is
 // recovered by decoding the 8-digit index back through the enumeration, so an index written by a
 // newer build with extra sources will fail here rather than resolve to the wrong source.
-inline bool parseSummaryFileName(const std::string& path, std::string& versionTag,
-                                 int& virtualDetectorID, std::string& dataSourceTag,
-                                 int& runNumber) {
+inline bool parseConfigureFileName(const std::string& path, const std::string& tier,
+                                   const std::string& owner, const std::string& suf,
+                                   const std::string& ext, std::string& versionTag,
+                                   int& virtualDetectorID, std::string& dataSourceTag,
+                                   int& runNumber) {
   const std::size_t slash = path.find_last_of("/\\");
   std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
 
-  const std::string ext = ".txt";
   if (base.size() <= ext.size()) return false;
   if (base.compare(base.size() - ext.size(), ext.size(), ext) != 0) return false;
   base = base.substr(0, base.size() - ext.size());
 
-  // Split the remainder on '.' — expect exactly {"etc", "mu2e", <desc>, <ver>, <seq>}.
+  // Split the remainder on '.' — expect exactly {<tier>, <owner>, <desc>, <ver>, <seq>}.
   std::vector<std::string> fields;
   std::size_t start = 0;
   while (true) {
@@ -157,11 +168,11 @@ inline bool parseSummaryFileName(const std::string& path, std::string& versionTa
     start = dot + 1;
   }
   if (fields.size() != 5) return false;
-  if (fields[0] != "etc" || fields[1] != "mu2e") return false;
+  if (fields[0] != tier) return false;
+  if (owner.empty() ? fields[1].empty() : fields[1] != owner) return false;
 
-  // <desc> = "STMVDResamplerConfigure_VD<id>_hitSummary"
+  // <desc> = "STMVDResamplerConfigure_VD<id><suf>"
   const std::string pre = "STMVDResamplerConfigure_VD";
-  const std::string suf = "_hitSummary";
   const std::string& desc = fields[2];
   if (desc.size() <= pre.size() + suf.size()) return false;
   if (desc.compare(0, pre.size(), pre) != 0) return false;
@@ -188,6 +199,25 @@ inline bool parseSummaryFileName(const std::string& path, std::string& versionTa
   dataSourceTag     = src;
   runNumber         = std::stoi(runStr);
   return true;
+}
+
+} // namespace fileNameParsing
+
+// Parse a hit summary name: etc.mu2e.STMVDResamplerConfigure_VD<id>_hitSummary.<ver>.<run6>_<src8>.txt
+inline bool parseSummaryFileName(const std::string& path, std::string& versionTag,
+                                 int& virtualDetectorID, std::string& dataSourceTag,
+                                 int& runNumber) {
+  return fileNameParsing::parseConfigureFileName(path, "etc", "mu2e", "_hitSummary", ".txt",
+                                                 versionTag, virtualDetectorID, dataSourceTag, runNumber);
+}
+
+// Parse a ROOT dump name: nts.<owner>.STMVDResamplerConfigure_VD<id>_hitDump.<ver>.<run6>_<src8>.root
+// Any owner is accepted: the name is set by hand at launch, and dumps exist under user names.
+inline bool parseRootDumpFileName(const std::string& path, std::string& versionTag,
+                                  int& virtualDetectorID, std::string& dataSourceTag,
+                                  int& runNumber) {
+  return fileNameParsing::parseConfigureFileName(path, "nts", "", "_hitDump", ".root",
+                                                 versionTag, virtualDetectorID, dataSourceTag, runNumber);
 }
 
 } // namespace VDResampler

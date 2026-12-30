@@ -2,17 +2,17 @@
 #define STMMC_VDResamplerConfigureCommon_hh
 //
 // Shared, ART-free half of the VDResampler training-configuration step: resolve a particle's entry
-// from the training plan and emit one self-contained training fcl per (source, particle).
+// from the training plan, count its selected hits, and write the hit summary and one self-contained
+// training fcl per (source, particle).
 //
-// Two modules need this and reach it from opposite directions:
-//   * VDResamplerConfigure counts hits in an ART event loop, decides per particle whether to train
-//     two-stage, WRITES the hit-summary .txt, and emits the fcls.
-//   * a re-emit job starts from an existing hit summary (pdgId / hitCount / TrainingMode /
-//     Stage1Method already decided and recorded) and only regenerates the fcls, e.g. after the
-//     training plan has been edited. It does NOT rewrite the summary — that file is its input, and
-//     only the hit-counting job has the information to produce one.
-// So the summary reader/writer is NOT here: writing belongs to VDResamplerConfigure alone. What is
-// shared is plan resolution, the two-stage / stage1Method decision, and fcl emission.
+// Two modules use it, and differ only in where the hits come from:
+//   * VDResamplerConfigure reads the ART dataset, and also writes the ROOT dump of its hits;
+//   * VDResamplerReconfigure reads that ROOT dump, to redo the summary and the fcls after the
+//     training plan has been edited, without going back to the dataset.
+// For the same plan and the same hits both write the same summary and the same fcls.
+//
+// The hit summary is always generated, never edited by hand. VDResamplerGenerateMix takes from it
+// which species have models, their hit counts (the mix weights), stage mode and rMax.
 //
 // Keeping ONE implementation matters: the generated file names are parsed back by
 // VDResamplerGenerateMix via VDResamplerNameHelper, so two independent emitters would silently
@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -44,7 +45,7 @@
 // Offline includes
 #include "Offline/STMMC/inc/VDResamplerNameHelper.hh"      // modelFileName / sanitizeTag / dataSourceNames
 #include "Offline/STMMC/inc/VDResamplerPtotResampler.hh"   // parseStage1Method (validation)
-#include "Offline/STMMC/inc/VDResamplerTransforms.hh"      // PeakTag (resolvePeakTags)
+#include "Offline/STMMC/inc/VDResamplerTransforms.hh"      // PeakTag (resolvePeakTags), insideSelection
 
 namespace mu2e {
   namespace VDResampler {
@@ -63,8 +64,8 @@ namespace mu2e {
     // plan's common_training_config (plus the job's own directories) by the calling module.
     struct EmitContext {
       std::string versionTag;         // this source's tag; embedded in every generated file name
-      std::string dataSourceTag;      // EleBeam / MuBeam / TargetStops1809 / Neutrals
-      std::string VDResamplerDir;     // model output directory ("" = cwd)
+      std::string dataSourceTag;      // one of VDResampler::dataSourceNames()
+      std::string VDResamplerDir;     // summary and model output directory ("" = cwd)
       std::string fclDir;             // generated-fcl directory ("" = fall back to VDResamplerDir)
       std::string treeName;           // TreeName for the ROOT training path
       std::string inputRootFile;      // may be empty / @nil -> placeholder + warning in the fcl
@@ -77,12 +78,13 @@ namespace mu2e {
       // the training modules read the SAME geometry the generate side does.
       std::string trainingPlanFile;
       // Parsed geometry, used here for model file names and the seed. NOT emitted into the
-      // generated fcl: the training modules read it from the plan themselves.
+      // generated fcl: the training modules read it from the plan themselves. The radius is
+      // per particle (rMax), and does go through the fcl, as one of the particle's keys.
       unsigned long virtualDetectorID = 0;
       double VDz0 = 0.0;
-      double VDr = 0.0;
       int runNumber = 0;
       bool trainingFromROOT = true;
+      int trainingThreshold = 0;      // fewer selected hits than this: the species is not trained
     };
 
     namespace detail {
@@ -116,6 +118,8 @@ namespace mu2e {
       // these, in fhicl's sorted order, so newly added plan keys still pass through (just ungrouped).
       inline const std::vector<std::string>& trainingKeyOrder() {
         static const std::vector<std::string> order = {
+          // --- hit selection ---
+          "rMax",
           // --- model architecture ---
           "SBDMuseTwoStageTraining", "SBDMmomentumBasis", "SBDMpositionBasis",
           "SBDMhidden", "SBDMlayers",
@@ -181,10 +185,9 @@ namespace mu2e {
     // Accepts either form, so existing plans keep working:
     //   * a bare string  -- one campaign tag shared by every source (the original behaviour);
     //   * a sequence     -- one tag PER SOURCE, indexed by the source's position in
-    //                       VDResampler::dataSourceNames() (EleBeam, MuBeam, TargetStops1809,
-    //                       Neutrals). Sources are re-trained on their own schedules, so tying
-    //                       every source to one tag forced a version bump on all of them
-    //                       whenever any single one was regenerated.
+    //                       VDResampler::dataSourceNames(). Sources are re-trained on their own
+    //                       schedules, so tying every source to one tag forced a version bump on
+    //                       all of them whenever any single one was regenerated.
     //
     // The sequence is indexed by the ENUMERATED source order, not by the order the entries
     // happen to be written in, so the list must be as long as dataSourceNames() and an
@@ -260,6 +263,25 @@ namespace mu2e {
         << source << "\" nor a 'default' entry.";
     }
 
+    // The particle's rMax [mm], required in every plan entry. Only hits inside this radius on the
+    // VD are used for the particle (insideSelection), and it is the VDr of its position transform.
+    inline double resolveRMax(const fhicl::ParameterSet& plan,
+                              const std::string& source, int pdgId,
+                              const std::string& moduleContext)
+    {
+      const fhicl::ParameterSet entry = resolvePlanEntry(plan, source, pdgId, moduleContext);
+      if (!entry.has_key("rMax"))
+        throw cet::exception(moduleContext)
+          << "trainingPlanFile: the entry for pdg " << pdgId << ", source \"" << source
+          << "\" is missing the required key 'rMax'.";
+      const double rMax = entry.get<double>("rMax");
+      if (!(rMax > 0.0) || !std::isfinite(rMax))
+        throw cet::exception(moduleContext)
+          << "trainingPlanFile: rMax for pdg " << pdgId << ", source \"" << source
+          << "\" must be positive (got " << rMax << " mm).";
+      return rMax;
+    }
+
     // Per-particle stage-1 method string (validated against the resampler enum).
     inline std::string resolveStage1Method(const fhicl::ParameterSet& plan,
                                            const std::string& source, int pdgId,
@@ -319,97 +341,25 @@ namespace mu2e {
       return tags;
     }
 
-    // One trained particle recovered from a hit summary. Untrained ('*') rows are not represented:
-    // they have no model and no training fcl, so readHitSummary() drops them.
-    struct SummaryRow {
-      int pdgId = 0;
-      int hitCount = 0;
-      bool useTwoStage = false;
-      std::string stage1Method;   // "-" for single-stage rows
-    };
-
-    // Read the trained rows out of a hit summary written by VDResamplerConfigure.
-    //
-    // Schema (4 columns; 3-column summaries from older jobs are still accepted, with Stage1Method
-    // defaulting to DIFFUSION for two-stage rows):
-    //   PDGID, HitCount, TrainingMode (1=all-at-once, 2=two-stage, *=below threshold), Stage1Method
-    //
-    // TrainingMode and Stage1Method are taken as recorded rather than re-derived from the plan: the
-    // hit-count fallback in resolveUseTwoStage() would otherwise let a plan edit silently flip an
-    // already-trained particle's stage mode, orphaning its model files.
-    inline std::vector<SummaryRow> readHitSummary(const std::string& path,
-                                                  const std::string& moduleContext)
-    {
-      std::ifstream in(path);
-      if (!in)
-        throw cet::exception(moduleContext) << "Cannot open hit summary file " << path;
-
-      auto trim = [](const std::string& s) {
-        const auto b = s.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) return std::string();
-        const auto e = s.find_last_not_of(" \t\r\n");
-        return s.substr(b, e - b + 1);
-      };
-
-      std::vector<SummaryRow> rows;
-      std::string line;
-      bool firstLine = true;
-      while (std::getline(in, line)) {
-        line = trim(line);
-        if (line.empty()) continue;
-        if (firstLine) { firstLine = false; continue; }  // header
-
-        std::vector<std::string> fields;
-        std::stringstream ss(line);
-        std::string item;
-        while (std::getline(ss, item, ',')) fields.push_back(trim(item));
-
-        if (fields.size() < 3)
-          throw cet::exception(moduleContext)
-            << "Malformed summary line in " << path << ": " << line;
-
-        const std::string modeToken = fields[2];
-        if (modeToken == kNotTrainedMode()) continue;  // below threshold: never trained
-        if (modeToken != "1" && modeToken != "2")
-          throw cet::exception(moduleContext)
-            << "Unexpected model mode token '" << modeToken << "' in " << path;
-
-        SummaryRow row;
-        row.pdgId       = std::stoi(fields[0]);
-        row.hitCount    = std::stoi(fields[1]);
-        row.useTwoStage = (modeToken == "2");
-        // Stage1Method is only meaningful for a two-stage model; single-stage rows carry '-'.
-        row.stage1Method = row.useTwoStage
-          ? ((fields.size() > 3) ? fields[3] : std::string("DIFFUSION"))
-          : kNoStage1Method();
-        if (row.useTwoStage)
-          (void) parseStage1Method(row.stage1Method, moduleContext); // validate; throws on typo
-        rows.push_back(row);
-      }
-
-      if (rows.empty())
-        throw cet::exception(moduleContext)
-          << "Hit summary " << path << " contains no trained particles.";
-      return rows;
-    }
-
     // The two-stage decision for one particle: the plan's explicit SBDMuseTwoStageTraining wins;
     // only when it is absent do we fall back to the hit-count rule (two-stage iff there are enough
-    // events to fit both stages). VDResamplerConfigure calls this and records the answer in the
-    // summary's TrainingMode column; a re-emit job reads that column instead of re-deciding, so a
-    // plan edit can never silently flip an already-trained particle's stage mode.
+    // events to fit both stages). The answer is recorded in the summary's TrainingMode column. If a
+    // plan edit changes it, the models trained before no longer fit the regenerated summary:
+    // their file names differ, so the generate side stops instead of using them.
     inline bool resolveUseTwoStage(const fhicl::ParameterSet& entry, int nHits) {
       return entry.get<bool>("SBDMuseTwoStageTraining", nHits > kTwoStageTrainingHitThreshold);
     }
 
-    // The VD geometry and versioning keys are required in common_training_config (single source of
-    // truth). Report each missing key by name instead of letting fhicl throw a generic get<> error.
+    // These keys are required in common_training_config (single source of truth). Report each missing
+    // key by name instead of letting fhicl throw a generic get<> error. The radius is not among
+    // them: it is per particle (see resolveRMax).
     inline void requireCommonKeys(const fhicl::ParameterSet& commonConfig,
                                   const std::string& trainingPlanFile,
                                   const std::string& moduleContext)
     {
       static const std::vector<std::string> required = {
-        "versionTag", "runNumber", "trainingFromROOTFile", "VirtualDetectorID", "VDz0", "VDr"
+        "versionTag", "runNumber", "trainingFromROOTFile", "VirtualDetectorID", "VDz0",
+        "trainingThreshold"
       };
       for (const std::string& key : required)
         if (!commonConfig.has_key(key))
@@ -442,7 +392,7 @@ namespace mu2e {
       ctx.trainingFromROOT  = commonConfig.get<bool>("trainingFromROOTFile");
       ctx.virtualDetectorID = static_cast<unsigned long>(commonConfig.get<int>("VirtualDetectorID"));
       ctx.VDz0              = commonConfig.get<double>("VDz0");
-      ctx.VDr               = commonConfig.get<double>("VDr");
+      ctx.trainingThreshold = commonConfig.get<int>("trainingThreshold");
       ctx.treeName          = commonConfig.get<std::string>("TreeName", "VDResamplerTrainingSetup/ttree");
       if (commonConfig.has_key("InputRootFile")) {
         try {
@@ -452,16 +402,15 @@ namespace mu2e {
           ctx.inputRootFileSet = false;  // @nil (or any non-string value): treat as unset
         }
       }
-      ctx.stepPointMCsTag  = commonConfig.get<std::string>("StepPointMCsTag", "compressDetStepMCsSTM116:");
-      ctx.simParticlemvTag = commonConfig.get<std::string>("SimParticlemvTag", "compressDetStepMCsSTM116:");
+      ctx.stepPointMCsTag  = commonConfig.get<std::string>("StepPointMCsTag", "compressDetStepMCsSTM136:");
+      ctx.simParticlemvTag = commonConfig.get<std::string>("SimParticlemvTag", "compressDetStepMCsSTM136:");
       return ctx;
     }
 
     // Emit ONE self-contained training fcl. Returns the path written.
     //
-    // useTwoStageTraining / stage1Method are passed in rather than re-derived so that both callers
-    // agree: VDResamplerConfigure computes them (resolveUseTwoStage / resolveStage1Method) on its
-    // way to writing the summary, while a re-emit job takes them straight from the summary columns.
+    // useTwoStageTraining / stage1Method are passed in rather than re-derived, so that the fcl always
+    // agrees with the summary row written beside it (writeSummaryAndTrainingFcls).
     inline std::string emitOneTrainingFcl(const fhicl::ParameterSet& entry,
                                           const EmitContext& ctx,
                                           int pdg, int nHits,
@@ -480,7 +429,7 @@ namespace mu2e {
       const std::string moduleName  = trainModule + tag;
       const std::string pathName    = "trainPathVD" + vdStr + "pdg" + pdgIdstr;
       // fcl file name mirrors the training module actually used (…TrainFromRoot_… vs …Train_…).
-      const std::string fclFile = detail::dirPrefix(fclFilePath) + trainModule + "_" + sanitizeTag(ctx.versionTag)
+      const std::string fclFile = detail::dirPrefix(fclFilePath) + trainModule + "_" + checkedVersionTag(ctx.versionTag)
                                 + "_VD" + vdStr + "_" + sanitizedDataSourceTag + "_pdg" + pdgIdstr + ".fcl";
 
       std::ofstream fclOutFile(fclFile);
@@ -532,13 +481,14 @@ namespace mu2e {
                    << modelDir << modelFileName("allAtOnce", ctx.versionTag, ctx.virtualDetectorID, ctx.dataSourceTag, pdg, ctx.runNumber) << "\"\n";
       }
 
-      // The training module reads VirtualDetectorID / VDz0 / VDr from this plan itself, the
-      // same way the generate side does, so the geometry is never copied through this fcl.
+      // The training module reads VirtualDetectorID / VDz0 from this plan itself, the same way the
+      // generate side does, so the common geometry is never copied through this fcl. rMax is one
+      // of the particle's own keys and is passed through below.
       fclOutFile << ind << "trainingPlanFile : \"" << ctx.trainingPlanFile << "\"\n"
                  << ind << "pdgID : " << pdg << "\n"
                  << ind << "SBDMtrainingSize : " << nHits << "\n";
 
-      // Pass through the plan's training keys (SBDM*), in a fixed readable grouping. stage1Method is
+      // Pass through the plan's training keys (rMax and SBDM*), in a fixed readable grouping. stage1Method is
       // excluded (generate-side). Keys not in trainingKeyOrder() are emitted afterwards in fhicl's
       // sorted order so newly added plan keys still flow through.
       const std::map<std::string, std::string> blocks = detail::renderKeyBlocks(entry);
@@ -565,7 +515,7 @@ namespace mu2e {
       fclOutFile << "services.message.destinations.log.categories.default.limit: -1\n";
       // Seed derived from this job's identity, NOT the wall clock: every fcl in a source is
       // written in one endJob, so a clock-based seed gives them all the same value, and a
-      // re-run of Configure on the same summary would not reproduce the earlier set. Mixing
+      // re-run on the same hits would not reproduce the earlier set. Mixing
       // (runNumber, source index, pdg, VD id) makes the seed unique per particle and stable
       // across re-runs, so a training result can be reproduced from its inputs.
       {
@@ -610,6 +560,121 @@ namespace mu2e {
           << "; the file is incomplete. Check available space and quota.";
 
       return fclFile;
+    }
+
+    // Counts the downstream-going hits of each species on the VD, in total and inside the species'
+    // rMax. The caller applies the VD and pz>0 cuts.
+    class HitCounter {
+    public:
+      struct Species {
+        double rMax = 0.0;   // from the plan, for this source
+        int nSelected = 0;   // inside rMax: the hits that are trained on
+        int nAll = 0;        // before the rMax cut
+      };
+
+      HitCounter(const fhicl::ParameterSet& plan, const std::string& source,
+                 const std::string& moduleContext) :
+        plan_(plan), source_(source), moduleContext_(moduleContext) {}
+
+      void count(int pdgId, double x, double y) {
+        auto it = species_.find(pdgId);
+        if (it == species_.end()) {
+          Species s;
+          s.rMax = resolveRMax(plan_, source_, pdgId, moduleContext_);
+          it = species_.emplace(pdgId, s).first;
+        }
+        ++it->second.nAll;
+        if (insideSelection(x, y, it->second.rMax)) ++it->second.nSelected;
+      }
+
+      const std::map<int, Species>& species() const { return species_; }
+
+    private:
+      fhicl::ParameterSet plan_;
+      std::string source_;
+      std::string moduleContext_;
+      std::map<int, Species> species_;   // by pdgId
+    };
+
+    // Write the hit summary of one source, replacing an existing one of the same name, and one
+    // training fcl per trained species. Returns the number of fcls written.
+    //
+    // Summary schema, 6 columns in every row:
+    //   PDGID
+    //   HitCount      hits inside rMax; the mix weight of the species
+    //   TrainingMode  1 = all-at-once, 2 = two-stage, * = below trainingThreshold, not trained
+    //   Stage1Method  DIFFUSION/INVERSE_CDF/... for two-stage, '-' otherwise
+    //   RMax          [mm], from the plan
+    //   HitCountAll   hits before the rMax cut
+    // Every species seen gets a row, trained or not. The file name embeds versionTag, VD id,
+    // dataSourceTag and runNumber, which the generator parses back out of it.
+    //
+    // The fcl of a species that an earlier job trained and this one does not is NOT deleted.
+    inline std::size_t writeSummaryAndTrainingFcls(const fhicl::ParameterSet& plan,
+                                                   const EmitContext& ctx,
+                                                   const std::map<int, HitCounter::Species>& species,
+                                                   const std::string& moduleContext)
+    {
+      const std::string summaryFile = detail::dirPrefix(ctx.VDResamplerDir)
+        + summaryFileName(ctx.versionTag, static_cast<int>(ctx.virtualDetectorID),
+                          ctx.dataSourceTag, ctx.runNumber);
+      std::ofstream sumOutFile(summaryFile);
+      if (!sumOutFile)
+        throw cet::exception(moduleContext) << "Cannot open file " << summaryFile;
+
+      // rMax must read back as exactly the same double: the generator compares it with the value
+      // stored in the model.
+      sumOutFile.precision(std::numeric_limits<double>::max_digits10);
+      sumOutFile << "PDGID,HitCount,TrainingMode,Stage1Method,RMax,HitCountAll\n";
+
+      std::size_t nFcls = 0;
+      for (const auto& [pdg, s] : species) {
+        const int nHits = s.nSelected;
+        std::string trainingMode = kNotTrainedMode();
+        std::string stage1Method = kNoStage1Method();
+
+        if (nHits < ctx.trainingThreshold) {
+          mf::LogWarning(moduleContext)
+            << "Particle type with PDGID " << pdg << " has only " << nHits << " hits inside its rMax of "
+            << s.rMax << " mm (" << s.nAll << " in total), which is below the training threshold of "
+            << ctx.trainingThreshold << ". This particle type will NOT be included in the training.";
+        } else {
+          // The entry already carries the @table::-expanded SBDM* keys plus SBDMuseTwoStageTraining /
+          // SBDMmomentumBasis / stage1Method.
+          const fhicl::ParameterSet entry =
+            resolvePlanEntry(plan, ctx.dataSourceTag, pdg, moduleContext);
+          const bool useTwoStageTraining = resolveUseTwoStage(entry, nHits);
+          trainingMode = useTwoStageTraining ? "2" : "1";
+          // stage1Method (the V2 two-stage stage-1 pTotal source) is only meaningful for a
+          // two-stage model; resolve/validate it only then.
+          if (useTwoStageTraining)
+            stage1Method = resolveStage1Method(plan, ctx.dataSourceTag, pdg, moduleContext);
+
+          const std::string fclFile = emitOneTrainingFcl(entry, ctx, pdg, nHits, useTwoStageTraining,
+                                                         stage1Method, moduleContext);
+          ++nFcls;
+          mf::LogInfo(moduleContext)
+            << "PDGID " << pdg << ": " << nHits << " of " << s.nAll << " hits inside rMax "
+            << s.rMax << " mm, " << (useTwoStageTraining ? "two-stage" : "all-at-once")
+            << ", " << fclFile;
+        }
+
+        sumOutFile << pdg << "," << nHits << "," << trainingMode << "," << stage1Method << ","
+                   << s.rMax << "," << s.nAll << "\n";
+      }
+
+      // The summary is the input every downstream step reads, so a write that failed part-way
+      // (a full disk or an exhausted grid quota) must not pass as success.
+      sumOutFile.flush();
+      if (!sumOutFile.good())
+        throw cet::exception(moduleContext)
+          << "Failed while writing the hit summary " << summaryFile
+          << "; the file is incomplete. Check available space and quota.";
+
+      mf::LogInfo(moduleContext)
+        << "Wrote hit summary " << summaryFile << " with " << species.size() << " species, "
+        << nFcls << " of them trained.";
+      return nFcls;
     }
 
   } // namespace VDResampler

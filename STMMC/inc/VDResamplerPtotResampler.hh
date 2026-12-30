@@ -29,6 +29,8 @@
 #include "TTree.h"
 #include "TSpline.h"
 
+#include "Offline/STMMC/inc/VDResamplerTransforms.hh"   // insideSelection
+
 namespace mu2e {
 namespace VDResampler {
 
@@ -68,16 +70,17 @@ inline void setBranchAddressChecked(TTree* ttree, const char* branch, T* target,
 }
 
 // ---------------------------------------------------------------------------
-// forEachAcceptedHitRoot — open `file`/`tree` and invoke cb(x,y,z,t,px,py,pz) for
-//   every hit passing the standard VD-resampler selection (matching VD id, pdgId
-//   (0 = any), pz>0). Mirrors the read loop in VDResamplerTrainFromRoot so the
-//   resampler sees the SAME accepted-hit set the trainer did. Branch schema:
+// forEachDownstreamHitRoot — open `file`/`tree` and invoke cb(pdgId,x,y,z,t,px,py,pz) for
+//   every hit on this VD with pz>0, whatever its species or position. The species is passed
+//   to cb rather than selected here so that one pass can count all of them, each with its own
+//   rMax (VDResamplerReconfigure). To read one particle's hits, use forEachAcceptedHitRoot.
+//   Branch schema:
 //   double time,x,y,z,px,py,pz; int pdgId; ULong64_t virtualdetectorId.
 // ---------------------------------------------------------------------------
-inline void forEachAcceptedHitRoot(
+inline void forEachDownstreamHitRoot(
     const std::string& file, const std::string& tree,
-    unsigned long virtualDetectorID, int pdgID, const std::string& moduleName,
-    const std::function<void(double,double,double,double,double,double,double)>& cb)
+    unsigned long virtualDetectorID, const std::string& moduleName,
+    const std::function<void(int,double,double,double,double,double,double,double)>& cb)
 {
     // TFile::Open is used to handle xroot:// paths.
     auto fin = std::unique_ptr<TFile>{TFile::Open(file.c_str(), "READ")};
@@ -100,13 +103,33 @@ inline void forEachAcceptedHitRoot(
     setBranchAddressChecked(ttree, "pdgId",             &stepPdgId, moduleName);
     setBranchAddressChecked(ttree, "virtualdetectorId", &vdId,      moduleName);
 
-    for (Long64_t i = 0; i < ttree->GetEntries(); ++i) {
+    const Long64_t nEntries = ttree->GetEntries();
+    for (Long64_t i = 0; i < nEntries; ++i) {
         ttree->GetEntry(i);
-        if (vdId != virtualDetectorID || (stepPdgId != pdgID && pdgID != 0) || pz <= 0)
+        if (vdId != virtualDetectorID || pz <= 0)
             continue;
-        cb(x, y, z, time, px, py, pz);
+        cb(stepPdgId, x, y, z, time, px, py, pz);
     }
     fin->Close();
+}
+
+// ---------------------------------------------------------------------------
+// forEachAcceptedHitRoot — invoke cb(x,y,z,t,px,py,pz) for every hit passing the standard
+//   VD-resampler selection: matching VD id, pdgId (0 = any), pz>0 and inside the particle's
+//   rMax (insideSelection). The trainer, the pTotal resampler and the mother distribution all
+//   read through this, so they see the SAME accepted-hit set.
+// ---------------------------------------------------------------------------
+inline void forEachAcceptedHitRoot(
+    const std::string& file, const std::string& tree,
+    unsigned long virtualDetectorID, int pdgID, double rMax, const std::string& moduleName,
+    const std::function<void(double,double,double,double,double,double,double)>& cb)
+{
+    forEachDownstreamHitRoot(file, tree, virtualDetectorID, moduleName,
+        [&](int stepPdgId, double x, double y, double z, double t, double px, double py, double pz) {
+            if ((stepPdgId != pdgID && pdgID != 0) || !insideSelection(x, y, rMax))
+                return;
+            cb(x, y, z, t, px, py, pz);
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -129,19 +152,20 @@ public:
     // Populate from a source ROOT file using the standard selection. After this the
     // sorted physical pTotal vector is ready; method-specific structures are built lazily.
     void buildFromRoot(const std::string& file, const std::string& tree,
-                       unsigned long virtualDetectorID, int pdgID,
+                       unsigned long virtualDetectorID, int pdgID, double rMax,
                        Stage1Method method, const std::string& moduleName)
     {
         method_ = method;
         ptot_.clear();
-        forEachAcceptedHitRoot(file, tree, virtualDetectorID, pdgID, moduleName,
+        forEachAcceptedHitRoot(file, tree, virtualDetectorID, pdgID, rMax, moduleName,
             [&](double, double, double, double, double px, double py, double pz) {
                 ptot_.push_back(std::sqrt(px * px + py * py + pz * pz));
             });
         if (ptot_.empty())
             throw cet::exception(moduleName)
                 << "PtotResampler: no accepted hits in " << file << ":" << tree
-                << " (VDid=" << virtualDetectorID << ", pdgId=" << pdgID << ", pz>0).";
+                << " (VDid=" << virtualDetectorID << ", pdgId=" << pdgID << ", pz>0, r<"
+                << rMax << " mm).";
         std::sort(ptot_.begin(), ptot_.end());
 
         // Report the accumulated sample size and, when small, an estimate of the

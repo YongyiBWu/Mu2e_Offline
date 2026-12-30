@@ -125,6 +125,7 @@ cet_build_plugin(VDResamplerConfigure art::module
 cet_build_plugin(VDResamplerReconfigure art::module
     REG_SOURCE src/VDResamplerReconfigure_module.cc
     LIBRARIES REG
+      art_root_io::TFileService_service
       Offline::GeneralUtilities
       Offline::MCDataProducts
 )
