@@ -84,4 +84,9 @@ services.TFileService.fileName : "vd_plots.root"
 #   ZMax  the inner face of the hall's east wall, where the back shielding sheet ends
 # Steps with r < 1210 enter almost by construction, since the cylinder starts at the VD. The
 # information is at larger r, where only inward-going particles enter.
-# physics.analyzers.VDPlots.Cylinder : { X : -3904.0  Y : 0.0  R : 1210.0  ZMin : 39730.0  ZMax : 41351.2 }
+#   SignalHalfWidth  photons within this of a PhotonLines entry (keV) are also studied on their
+#         own, so that rMax can be chosen for the signal and not for the more numerous
+#         lower-energy photons. 1 keV as SBDMpeakTagHalfWidths in VDResamplerTrainingPlan.fcl; it
+#         covers the difference between the PhotonLines above and the generated energies
+#         (e.g. 843.76 and 346.828 keV).
+# physics.analyzers.VDPlots.Cylinder : { X : -3904.0  Y : 0.0  R : 1210.0  ZMin : 39730.0  ZMax : 41351.2  SignalHalfWidth : 1.0 }

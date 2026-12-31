@@ -30,8 +30,13 @@
 //   h2_d_vs_r    d against r, every downstream-going step. Counting only d <= R2 gives the
 //                result for a cylinder of another radius R2 (same axis and z range).
 //   h2_y_vs_x_cyl, h_Ek_cyl, h_log10t_cyl   entering steps only
-// The endJob summary lists the rMax that keeps 90 to 99.9 % of the entering steps. It covers
-// one job: for hadded output, repeat it from the merged h_r and h_r_cyl.
+// and, for photons only, the same for the signal photons of each PhotonLines entry, those with
+// |Ek - line| <= Cylinder.SignalHalfWidth:
+//   h_r_<line>keV, h_r_cyl_<line>keV, h2_d_vs_r_<line>keV, h2_y_vs_x_cyl_<line>keV
+// The histograms without a line in their name hold all photons, signal included.
+// The endJob summary lists the rMax that keeps 90 to 99.9 % of the entering steps, for each
+// species and for each line's signal photons. It covers one job: for hadded output, repeat it
+// from the merged h_r* and h_r_cyl*.
 // The straight line ignores scattering in air, walls and floor, so a particle that scatters
 // into the cylinder is not counted as entering.
 //
@@ -87,6 +92,7 @@ namespace mu2e {
         fhicl::Atom<double> R{Name("R"), Comment("Cylinder radius (mm)")};
         fhicl::Atom<double> ZMin{Name("ZMin"), Comment("Upstream end of the cylinder (mm)")};
         fhicl::Atom<double> ZMax{Name("ZMax"), Comment("Downstream end of the cylinder (mm)")};
+        fhicl::Atom<double> SignalHalfWidth{Name("SignalHalfWidth"), Comment("Photons within this of a PhotonLines entry (keV) are that line's signal, and are also studied separately")};
       };
       struct Config {
         fhicl::Atom<art::InputTag> StepPointMCsTag{Name("StepPointMCsTag"), Comment("Tag identifying the StepPointMCs")};
@@ -110,6 +116,13 @@ namespace mu2e {
       void analyze(const art::Event& event) override;
       void endJob() override;
     private:
+      // The cylinder study of one group of steps: a whole species, or one line's signal photons.
+      struct CylinderHists {
+        TH1D *r = nullptr, *rCyl = nullptr;
+        TH2D *dr = nullptr, *yxCyl = nullptr;
+        long nDownstream = 0;     // pz > 0
+        long nEnter = 0;          // pz > 0 and entering the cylinder
+      };
       struct Hists {
         TH1D *x = nullptr, *y = nullptr, *t = nullptr, *log10t = nullptr;
         TH1D *px = nullptr, *py = nullptr, *pz = nullptr, *pTot = nullptr, *Ek = nullptr;
@@ -119,19 +132,26 @@ namespace mu2e {
         long nOutsideZ = 0;       // steps with z outside [ZMin, ZMax]
         double zLo = 0., zHi = 0.; // the most extreme z seen
         // The rest is used only with a Cylinder.
-        TH1D *r = nullptr, *rCyl = nullptr, *EkCyl = nullptr, *log10tCyl = nullptr;
-        TH2D *dr = nullptr, *yxCyl = nullptr;
+        CylinderHists cylAll;
+        std::vector<CylinderHists> cylSignal; // photons only, one per PhotonLines entry
+        TH1D *EkCyl = nullptr, *log10tCyl = nullptr;
         long nUpstream = 0;       // pz <= 0
-        long nDownstream = 0;     // pz > 0
-        long nEnter = 0;          // pz > 0 and entering the cylinder
       };
       struct Cylinder {
         double x = 0., y = 0., r = 0., zMin = 0., zMax = 0.;
+        double signalHalfWidth = 0.; // keV
       };
       // Smallest distance of the straight line through pos along mom from the cylinder axis,
       // within the cylinder's z range and not upstream of pos. Needs mom.z() > 0. Infinite if
       // pos is already past the cylinder.
       double closestDistance(const CLHEP::Hep3Vector& pos, const CLHEP::Hep3Vector& mom) const;
+      // Adds one downstream-going step at pos, with r and d as defined in the header.
+      void fillCylinder(CylinderHists& c, const CLHEP::Hep3Vector& pos, double r, double d) const;
+      // Counts of c, and the rMax that keeps 90 to 99.9 % of its entering steps. all is the
+      // whole species: for a line's signal photons, the share of all entering photons that each
+      // rMax keeps is given too.
+      void reportCylinder(mf::LogInfo& log, const std::string& what, const CylinderHists& c,
+                          const CylinderHists& all) const;
       art::ProductToken<StepPointMCCollection> StepPointMCsToken;
       art::ProductToken<SimParticleCollection> SimParticlemvToken;
       unsigned long virtualDetectorId = 0;
@@ -190,10 +210,13 @@ namespace mu2e {
       double rHi = 0.;
       if (auto const cyl = conf().Cylinder()) {
         useCylinder = true;
-        cylinder = Cylinder{cyl->X(), cyl->Y(), cyl->R(), cyl->ZMin(), cyl->ZMax()};
+        cylinder = Cylinder{cyl->X(), cyl->Y(), cyl->R(), cyl->ZMin(), cyl->ZMax(), cyl->SignalHalfWidth()};
         if (!(cylinder.r > 0.) || !(cylinder.zMax > cylinder.zMin))
           throw cet::exception("VirtualDetectorPlots") << "Cylinder needs R > 0 and ZMax > ZMin, got R " << cylinder.r
                                                        << " and z [" << cylinder.zMin << ", " << cylinder.zMax << "].";
+        if (!(cylinder.signalHalfWidth > 0.))
+          throw cet::exception("VirtualDetectorPlots") << "Cylinder.SignalHalfWidth must be positive, got "
+                                                       << cylinder.signalHalfWidth << " keV.";
         const double dxFar = std::max(std::abs(xLo - VDResampler::kX0), std::abs(xHi - VDResampler::kX0));
         const double dyFar = std::max(std::abs(yLo - VDResampler::kY0), std::abs(yHi - VDResampler::kY0));
         nr = nBins(0., std::hypot(dxFar, dyFar), xyW, "r axis");
@@ -230,12 +253,22 @@ namespace mu2e {
         h.Ek     = dir.make<TH1D>("h_Ek",     ";E_{k} [MeV];steps", ekBins, 0., ekMax);
         h.yx     = dir.make<TH2D>("h2_y_vs_x", ";x [mm];y [mm]", nx, xLo, xHi, ny, yLo, yHi);
         if (useCylinder) {
-          h.r         = dir.make<TH1D>("h_r",           ";r [mm];downstream-going steps", nr, 0., rHi);
-          h.rCyl      = dir.make<TH1D>("h_r_cyl",       ";r [mm];entering steps", nr, 0., rHi);
-          h.dr        = dir.make<TH2D>("h2_d_vs_r",     ";r [mm];d [mm]", nr, 0., rHi, nr, 0., rHi);
-          h.yxCyl     = dir.make<TH2D>("h2_y_vs_x_cyl", ";x [mm];y [mm]", nx, xLo, xHi, ny, yLo, yHi);
+          // suffix: empty for the whole species, "_<line>keV" for a line's signal photons.
+          auto makeCylinderHists = [&](const std::string& suffix) {
+            CylinderHists c;
+            c.r     = dir.make<TH1D>(("h_r" + suffix).c_str(),           ";r [mm];downstream-going steps", nr, 0., rHi);
+            c.rCyl  = dir.make<TH1D>(("h_r_cyl" + suffix).c_str(),       ";r [mm];entering steps", nr, 0., rHi);
+            c.dr    = dir.make<TH2D>(("h2_d_vs_r" + suffix).c_str(),     ";r [mm];d [mm]", nr, 0., rHi, nr, 0., rHi);
+            c.yxCyl = dir.make<TH2D>(("h2_y_vs_x_cyl" + suffix).c_str(), ";x [mm];y [mm]", nx, xLo, xHi, ny, yLo, yHi);
+            return c;
+          };
+          h.cylAll    = makeCylinderHists("");
           h.EkCyl     = dir.make<TH1D>("h_Ek_cyl",      ";E_{k} [MeV];entering steps", ekBins, 0., ekMax);
           h.log10tCyl = dir.make<TH1D>("h_log10t_cyl",  ";log_{10}(t/ns);entering steps", log10tBins, log10tLo, log10tHi);
+          if (pdg == 22) { // PDGCode::gamma
+            for (double line : photonLines)
+              h.cylSignal.push_back(makeCylinderHists("_" + token(line) + "keV"));
+          }
         }
         if (pdg == 22) { // PDGCode::gamma
           for (double line : photonLines) {
@@ -259,6 +292,43 @@ namespace mu2e {
     const double u2 = ux*ux + uy*uy;
     const double s = (u2 > 0.) ? std::clamp(-(dx*ux + dy*uy) / u2, sLo, sHi) : sLo;
     return std::hypot(dx + s*ux, dy + s*uy);
+  };
+
+  void VirtualDetectorPlots::fillCylinder(CylinderHists& c, const CLHEP::Hep3Vector& pos, double r, double d) const {
+    ++c.nDownstream;
+    c.r->Fill(r);
+    c.dr->Fill(r, d);
+    if (d <= cylinder.r) {
+      ++c.nEnter;
+      c.rCyl->Fill(r);
+      c.yxCyl->Fill(pos.x(), pos.y());
+    }
+  };
+
+  void VirtualDetectorPlots::reportCylinder(mf::LogInfo& log, const std::string& what, const CylinderHists& c,
+                                            const CylinderHists& all) const {
+    log << "  " << what << ", downstream-going: " << c.nDownstream
+        << ", of which entering the cylinder: " << c.nEnter << "\n";
+    if (c.nEnter == 0)
+      return;
+    for (double keep : {0.90, 0.95, 0.99, 0.999}) {
+      // Upper edge of the first r bin at which this fraction of the entering steps is reached.
+      double nEnterBelow = 0.;
+      int bin = 0;
+      while (bin < c.rCyl->GetNbinsX() && nEnterBelow < keep * c.nEnter) {
+        ++bin;
+        nEnterBelow += c.rCyl->GetBinContent(bin);
+      }
+      log << "    " << 100. * keep << " % of the entering steps: ";
+      if (nEnterBelow < keep * c.nEnter) {
+        log << "not reached within the r axis\n";
+        continue;
+      }
+      log << "rMax " << c.rCyl->GetXaxis()->GetBinUpEdge(bin) << " mm, which keeps ";
+      if (&c != &all)
+        log << 100. * all.rCyl->Integral(1, bin) / all.nEnter << " % of all entering and ";
+      log << 100. * all.r->Integral(1, bin) / all.nDownstream << " % of all downstream-going steps\n";
+    }
   };
 
   void VirtualDetectorPlots::analyze(const art::Event& event) {
@@ -308,15 +378,14 @@ namespace mu2e {
         if (mom.z() > 0.) {
           const double r = std::hypot(pos.x() - VDResampler::kX0, pos.y() - VDResampler::kY0);
           const double d = closestDistance(pos, mom);
-          ++h.nDownstream;
-          h.r->Fill(r);
-          h.dr->Fill(r, d);
+          fillCylinder(h.cylAll, pos, r, d);
           if (d <= cylinder.r) {
-            ++h.nEnter;
-            h.rCyl->Fill(r);
-            h.yxCyl->Fill(pos.x(), pos.y());
             h.EkCyl->Fill(ek);
             h.log10tCyl->Fill(log10t);
+          }
+          for (size_t i = 0; i < h.cylSignal.size(); ++i) {
+            if (std::abs(1000. * ek - photonLines[i]) <= cylinder.signalHalfWidth) // keV
+              fillCylinder(h.cylSignal[i], pos, r, d);
           }
         }
         else {
@@ -342,25 +411,12 @@ namespace mu2e {
       }
       if (!useCylinder)
         continue;
-      log << "  upstream-going: " << h.nUpstream << ", downstream-going: " << h.nDownstream
-          << ", of which entering the cylinder: " << h.nEnter << "\n";
-      if (h.nEnter == 0)
-        continue;
-      for (double keep : {0.90, 0.95, 0.99, 0.999}) {
-        // Upper edge of the first r bin at which this fraction of the entering steps is reached.
-        double nEnterBelow = 0., nBelow = 0.;
-        int bin = 0;
-        while (bin < h.rCyl->GetNbinsX() && nEnterBelow < keep * h.nEnter) {
-          ++bin;
-          nEnterBelow += h.rCyl->GetBinContent(bin);
-          nBelow += h.r->GetBinContent(bin);
-        }
-        log << "    " << 100. * keep << " % of the entering steps: ";
-        if (nEnterBelow < keep * h.nEnter)
-          log << "not reached within the r axis\n";
-        else
-          log << "rMax " << h.rCyl->GetXaxis()->GetBinUpEdge(bin) << " mm, which keeps "
-              << 100. * nBelow / h.nDownstream << " % of all downstream-going steps\n";
+      log << "  upstream-going: " << h.nUpstream << "\n";
+      reportCylinder(log, "all steps", h.cylAll, h.cylAll);
+      for (size_t i = 0; i < h.cylSignal.size(); ++i) {
+        std::ostringstream what;
+        what << photonLines[i] << " +- " << cylinder.signalHalfWidth << " keV signal";
+        reportCylinder(log, what.str(), h.cylSignal[i], h.cylAll);
       }
     }
     for (const auto& [pdg, n] : otherPdgIds)
