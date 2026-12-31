@@ -30,8 +30,9 @@
 //   h2_d_vs_r    d against r, every downstream-going step. Counting only d <= R2 gives the
 //                result for a cylinder of another radius R2 (same axis and z range).
 //   h2_y_vs_x_cyl, h_Ek_cyl, h_log10t_cyl   entering steps only
-// and, for photons only, the same for the signal photons of each PhotonLines entry, those with
-// |Ek - line| <= Cylinder.SignalHalfWidth:
+// and, for photons only, the same for the signal photons of each Cylinder.SignalLines entry,
+// those with |Ek - line| <= Cylinder.SignalHalfWidth. SignalLines lists only the lines the
+// dataset was generated with, and is empty for one without a signal line:
 //   h_r_<line>keV, h_r_cyl_<line>keV, h2_d_vs_r_<line>keV, h2_y_vs_x_cyl_<line>keV
 // The histograms without a line in their name hold all photons, signal included.
 // The endJob summary lists the rMax that keeps 90 to 99.9 % of the entering steps, for each
@@ -92,7 +93,8 @@ namespace mu2e {
         fhicl::Atom<double> R{Name("R"), Comment("Cylinder radius (mm)")};
         fhicl::Atom<double> ZMin{Name("ZMin"), Comment("Upstream end of the cylinder (mm)")};
         fhicl::Atom<double> ZMax{Name("ZMax"), Comment("Downstream end of the cylinder (mm)")};
-        fhicl::Atom<double> SignalHalfWidth{Name("SignalHalfWidth"), Comment("Photons within this of a PhotonLines entry (keV) are that line's signal, and are also studied separately")};
+        fhicl::Sequence<double> SignalLines{Name("SignalLines"), Comment("Signal photon line energies of this dataset (keV), each also studied separately; empty if it has none")};
+        fhicl::Atom<double> SignalHalfWidth{Name("SignalHalfWidth"), Comment("Photons within this of a SignalLines entry (keV) are that line's signal")};
       };
       struct Config {
         fhicl::Atom<art::InputTag> StepPointMCsTag{Name("StepPointMCsTag"), Comment("Tag identifying the StepPointMCs")};
@@ -133,13 +135,14 @@ namespace mu2e {
         double zLo = 0., zHi = 0.; // the most extreme z seen
         // The rest is used only with a Cylinder.
         CylinderHists cylAll;
-        std::vector<CylinderHists> cylSignal; // photons only, one per PhotonLines entry
+        std::vector<CylinderHists> cylSignal; // photons only, one per SignalLines entry
         TH1D *EkCyl = nullptr, *log10tCyl = nullptr;
         long nUpstream = 0;       // pz <= 0
       };
       struct Cylinder {
         double x = 0., y = 0., r = 0., zMin = 0., zMax = 0.;
-        double signalHalfWidth = 0.; // keV
+        std::vector<double> signalLines; // keV
+        double signalHalfWidth = 0.;     // keV
       };
       // Smallest distance of the straight line through pos along mom from the cylinder axis,
       // within the cylinder's z range and not upstream of pos. Needs mom.z() > 0. Infinite if
@@ -210,7 +213,8 @@ namespace mu2e {
       double rHi = 0.;
       if (auto const cyl = conf().Cylinder()) {
         useCylinder = true;
-        cylinder = Cylinder{cyl->X(), cyl->Y(), cyl->R(), cyl->ZMin(), cyl->ZMax(), cyl->SignalHalfWidth()};
+        cylinder = Cylinder{cyl->X(), cyl->Y(), cyl->R(), cyl->ZMin(), cyl->ZMax(),
+                            cyl->SignalLines(), cyl->SignalHalfWidth()};
         if (!(cylinder.r > 0.) || !(cylinder.zMax > cylinder.zMin))
           throw cet::exception("VirtualDetectorPlots") << "Cylinder needs R > 0 and ZMax > ZMin, got R " << cylinder.r
                                                        << " and z [" << cylinder.zMin << ", " << cylinder.zMax << "].";
@@ -266,7 +270,7 @@ namespace mu2e {
           h.EkCyl     = dir.make<TH1D>("h_Ek_cyl",      ";E_{k} [MeV];entering steps", ekBins, 0., ekMax);
           h.log10tCyl = dir.make<TH1D>("h_log10t_cyl",  ";log_{10}(t/ns);entering steps", log10tBins, log10tLo, log10tHi);
           if (pdg == 22) { // PDGCode::gamma
-            for (double line : photonLines)
+            for (double line : cylinder.signalLines)
               h.cylSignal.push_back(makeCylinderHists("_" + token(line) + "keV"));
           }
         }
@@ -384,7 +388,7 @@ namespace mu2e {
             h.log10tCyl->Fill(log10t);
           }
           for (size_t i = 0; i < h.cylSignal.size(); ++i) {
-            if (std::abs(1000. * ek - photonLines[i]) <= cylinder.signalHalfWidth) // keV
+            if (std::abs(1000. * ek - cylinder.signalLines[i]) <= cylinder.signalHalfWidth) // keV
               fillCylinder(h.cylSignal[i], pos, r, d);
           }
         }
@@ -415,7 +419,7 @@ namespace mu2e {
       reportCylinder(log, "all steps", h.cylAll, h.cylAll);
       for (size_t i = 0; i < h.cylSignal.size(); ++i) {
         std::ostringstream what;
-        what << photonLines[i] << " +- " << cylinder.signalHalfWidth << " keV signal";
+        what << cylinder.signalLines[i] << " +- " << cylinder.signalHalfWidth << " keV signal";
         reportCylinder(log, what.str(), h.cylSignal[i], h.cylAll);
       }
     }
